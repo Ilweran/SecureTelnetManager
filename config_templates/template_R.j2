@@ -1,0 +1,128 @@
+hostname {{ device }}
+
+ip cef
+clns routing
+interface Loopback0
+ ip address {{ lo0ip }} 255.255.255.255
+ ip router isis
+ exit
+{% if device in ['R1', 'R2', 'R3', 'R4', 'R5', 'R8', 'R9', 'R10'] %}
+interface Ethernet0/0
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet0/0.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ clns router isis
+ isis network point-to-point
+{% endif -%}
+{% if device in ['R6', 'R7'] %}
+interface Ethernet0/0
+ no shutdown
+ ip address {{ netaip}} {{ netamask }}
+ ip router isis
+ clns router isis
+{% endif -%}
+{% if device in ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9'] %}
+interface Ethernet0/1
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet0/1.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ clns router isis
+ isis network point-to-point
+{% endif -%}
+{% if device in ['R3', 'R4', 'R3', 'R6', 'R7', 'R9'] %}
+interface Ethernet0/2
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet0/2.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ isis network point-to-point
+{% endif -%}
+{% if device in ['R5', 'R8'] %}
+interface Ethernet0/2
+ no shutdown
+ ip address {{ netaip}} {{ netamask }}
+ ip router isis
+ clns router isis
+{% endif -%}
+{% if device in ['R3', 'R4', 'R5', 'R7', 'R8'] %}
+interface Ethernet0/3
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet0/3.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ isis network point-to-point
+{% endif -%}
+{% if device in ['R5', 'R8'] %}
+interface Ethernet1/0
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet1/0.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ isis network point-to-point
+{% endif -%}
+{% if device in ['R8'] %}
+interface Ethernet1/1
+ no shutdown
+ no ip address
+ duplex auto
+ clns router isis
+interface Ethernet1/1.1
+ encapsulation dot1Q 1 native
+ ip unnumbered Loopback0
+ ip router isis
+ isis network point-to-point
+{% endif -%}
+
+router isis
+{% if device == 'R1' or device == 'R2' or device == 'R3' or device == 'R4' %}
+ net 49.0002.{{ sysid }}.00
+{% elif device == 'R5' or device == 'R6' or device == 'R7' or device == 'R8' %}
+ net 49.0001.{{ sysid }}.00
+{% elif device == 'R9' or device == 'R10' %}
+ no net 49.0002.{{ sysid }}.00
+ net 49.0003.{{ sysid }}.00
+{% endif %}
+ {% if device == 'R1' or device == 'R2' or device == 'R10' %}
+ is-type level-1
+ {% elif device == 'R3' or device == 'R4' or device == 'R9' %}
+ is-type level-1-2
+ {% elif device == 'R5' or device == 'R6' or device == 'R7' or device == 'R8' %}
+ is-type level-2-only
+ {% endif -%}
+ metric-style wide
+ip forward-protocol nd
+no ip http server
+no ip http secure-server
+line con 0
+ exec-timeout 0 0
+ logging synchronous
+line aux 0
+line vty 0 4
+ exec-timeout 0 0
+ logging synchronous
+ login
+ transport input ssh
+end
+copy running-config startup-config
