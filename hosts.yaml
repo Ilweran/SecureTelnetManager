@@ -1,0 +1,25 @@
+devices:
+  - device: POD1-SW1
+    tcpport: 37585
+    lo0ip: 192.168.255.1
+    vendor: cisco
+    device_type: switch  # Optional: selects router.j2 vs switch.j2
+    template: config_templates/cisco/switch.j2  # Optional: override default template
+
+  - device: CSR_POD1_NODE1
+    tcpport: 32770
+    lo0ip: 192.168.255.2
+    vendor: cisco
+    device_type: router
+    template: config_templates/cisco/router.j2
+
+  - device: CSR_POD1_NODE2
+    tcpport: 32773
+    lo0ip: 192.168.255.3
+    vendor: cisco
+    device_type: router
+    template: config_templates/cisco/router.j2  # Optional: custom template for this device
+    network:
+      ip: 192.168.1.1
+      mask: 255.255.255.248
+
