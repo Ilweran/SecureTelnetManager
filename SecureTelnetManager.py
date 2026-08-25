@@ -85,6 +85,43 @@ class SecureTelnetManager:
             'netamask': device.get('network', {}).get('mask', '')
         }
 
+    def resolve_ports_from_api(self, inventory, api_client, lab_path):
+        """Enrich inventory with live Telnet ports fetched from the EVE-NG REST API.
+
+        For each device whose 'device' name matches an EVE-NG node name, tcpport is
+        updated to the currently assigned value. Devices with a static tcpport and no
+        API match retain their existing value. If the API call fails entirely, all
+        existing static ports are preserved and a warning is logged.
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+
+        try:
+            port_map = api_client.get_lab_nodes(lab_path)
+        except Exception as e:
+            logger.warning(
+                f"EVE-NG API port resolution failed ({e}); using static ports from inventory"
+            )
+            return inventory
+
+        for device in inventory:
+            node_name = device.get('device', '')
+            if node_name in port_map:
+                resolved = port_map[node_name]
+                if device.get('tcpport') and device['tcpport'] != resolved:
+                    logger.info(
+                        f"  {node_name}: port updated {device['tcpport']} → {resolved} (EVE-NG API)"
+                    )
+                else:
+                    logger.info(f"  {node_name}: port {resolved} (EVE-NG API)")
+                device['tcpport'] = resolved
+            elif not device.get('tcpport'):
+                logger.warning(
+                    f"  {node_name}: not found in EVE-NG API and no static port — will be skipped"
+                )
+
+        return inventory
+
     def close_connections(self):
         """Close all SSH tunnels and the SSH connection."""
         for port, tunnel in self.tunnels.items():

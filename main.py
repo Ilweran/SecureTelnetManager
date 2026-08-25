@@ -23,6 +23,7 @@ from datetime import datetime
 from SecureTelnetManager import SecureTelnetManager
 from network_devices import DeviceFactory, CiscoIOSDevice
 from connection_params import ConnectionParameters
+from eve_ng_api import EVENGApiClient
 
 # =============================================================================
 # CONFIGURATION
@@ -83,17 +84,31 @@ def print_device_status(device_name, status, details=""):
     print(f"  {icon} [{device_name}] {details}")
 
 def validate_inventory(inventory):
-    """Validate the loaded device inventory."""
+    """Validate the loaded device inventory after port resolution."""
     if not inventory:
         raise ValueError("Device inventory is empty")
-    
-    required_fields = ['device', 'tcpport']
+
     for i, device in enumerate(inventory):
-        for field in required_fields:
-            if field not in device or not device[field]:
-                raise ValueError(f"Device {i}: Missing required field '{field}'")
-    
-    logger.info(f"Inventory validation passed: {len(inventory)} devices")
+        if not device.get('device'):
+            raise ValueError(f"Device {i}: Missing required field 'device'")
+        if not device.get('tcpport'):
+            logger.warning(
+                f"Device '{device.get('device', i)}': no tcpport resolved — "
+                "it will be skipped (check that the node name in hosts.yaml matches "
+                "the EVE-NG lab node label exactly)"
+            )
+
+    configurable = [d for d in inventory if d.get('tcpport')]
+    if not configurable:
+        raise ValueError(
+            "No devices have a resolved tcpport. "
+            "Verify the EVE-NG API credentials and lab path, "
+            "and ensure node names in hosts.yaml match EVE-NG node labels."
+        )
+
+    logger.info(
+        f"Inventory validation: {len(configurable)}/{len(inventory)} device(s) ready to configure"
+    )
     return True
 
 def render_template(template_path, device_info):
@@ -271,6 +286,7 @@ def main():
         
         param_manager = ConnectionParameters()
         param_manager.get_parameters_from_user()
+        param_manager.get_eve_api_parameters()
         
         # =========================================================================
         # STEP 2: Initialize SSH Connection to Console Server
@@ -293,12 +309,36 @@ def main():
         # STEP 3: Load Device Inventory from YAML
         # =========================================================================
         print_header("LOADING DEVICE INVENTORY", char="-")
-        
+
         try:
             inventory = session.load_device_inventory(Config.YAML_FILE)
-            validate_inventory(inventory)
         except Exception as e:
             logger.error(f"Failed to load inventory: {e}")
+            print_device_status("INVENTORY", 'failed', str(e))
+            session.close_connections()
+            sys.exit(1)
+
+        # =========================================================================
+        # STEP 3a: Resolve Live Telnet Ports via EVE-NG REST API
+        # =========================================================================
+        print_header("RESOLVING TELNET PORTS VIA EVE-NG API", char="-")
+
+        api_client = EVENGApiClient(param_manager.ssh_host)
+        try:
+            api_client.login(param_manager.eve_api_user, param_manager.eve_api_password)
+            inventory = session.resolve_ports_from_api(
+                inventory, api_client, param_manager.lab_path
+            )
+            api_client.logout()
+        except Exception as e:
+            logger.warning(
+                f"EVE-NG API login failed ({e}); falling back to static ports in hosts.yaml"
+            )
+
+        try:
+            validate_inventory(inventory)
+        except Exception as e:
+            logger.error(f"Inventory validation failed: {e}")
             print_device_status("INVENTORY", 'failed', str(e))
             session.close_connections()
             sys.exit(1)

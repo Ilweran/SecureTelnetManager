@@ -17,6 +17,9 @@ class ConnectionParameters:
         self._console_username = None
         self._console_password = None
         self._console_enable = None
+        self._eve_api_user = None
+        self._eve_api_password = None
+        self._lab_path = None
 
     def _validate_ipv4(self, host_str):
         """Validates if the input string is a valid IPv4 address."""
@@ -38,6 +41,102 @@ class ConnectionParameters:
         except ValueError:
             print("Error: Invalid port input. Please enter a numerical value.")
             return False
+
+    def get_ssh_parameters(self):
+        """Prompt for SSH console-server credentials only (no device CLI creds)."""
+        print("\n=== Console Server SSH Credentials ===")
+
+        while not self._ssh_host:
+            host_input = input("Enter SSH Host (IPv4 e.g., 192.168.3.18): ").strip()
+            if self._validate_ipv4(host_input):
+                self._ssh_host = host_input
+            else:
+                print(f"Error: '{host_input}' is not a valid IPv4 address.")
+
+        while not self._ssh_port:
+            port_input = input("Enter SSH Port [22]: ").strip() or "22"
+            if self._validate_port(port_input):
+                self._ssh_port = int(port_input)
+
+        while not self._ssh_user:
+            user_input = input("Enter SSH User: ").strip()
+            if user_input:
+                self._ssh_user = user_input
+            else:
+                print("Error: Username cannot be empty.")
+
+        while not self._ssh_password:
+            try:
+                self._ssh_password = getpass.getpass(
+                    prompt=f"Enter SSH Password for {self._ssh_user}: ")
+            except Exception as e:
+                print(f"Error getting password securely: {e}")
+                self._ssh_password = input(
+                    f"Enter SSH Password for {self._ssh_user} (visible): ")
+            if not self._ssh_password:
+                print("Error: Password cannot be empty.")
+                self._ssh_password = None
+
+        print("\n=== SSH Credentials Secured ===")
+
+    def get_eve_api_credentials(self):
+        """Prompt for EVE-NG REST API credentials only (no lab path)."""
+        print("\n=== EVE-NG REST API Credentials ===")
+
+        while not self._eve_api_user:
+            self._eve_api_user = input(
+                "Enter EVE-NG API Username [admin]: ").strip() or "admin"
+
+        while not self._eve_api_password:
+            try:
+                self._eve_api_password = getpass.getpass(
+                    prompt=f"Enter EVE-NG API Password for {self._eve_api_user}: ")
+            except Exception as e:
+                print(f"Error getting password securely: {e}")
+                self._eve_api_password = input(
+                    f"Enter EVE-NG API Password (visible): ")
+            if not self._eve_api_password:
+                print("Error: Password cannot be empty.")
+                self._eve_api_password = None
+
+    def set_lab_path(self, path):
+        """Set the lab path directly (e.g. from a lab discovery menu)."""
+        self._lab_path = path
+
+    def get_cli_credentials_optional(self):
+        """Prompt for device CLI credentials, allowing blank values.
+
+        For unconfigured or freshly-booted devices (e.g. Arista vEOS default
+        login is 'admin' with no password, no enable password).
+
+        Returns a dict with 'username', 'password', 'enable_secret'.
+        All values may be empty strings.
+        """
+        print("\n=== Network Device CLI Credentials ===")
+        print("  (Press Enter to use empty/default — for unconfigured devices)")
+
+        username = input("  CLI Username [admin]: ").strip() or "admin"
+
+        try:
+            password = getpass.getpass("  CLI Password (Enter for none): ")
+        except Exception:
+            password = input("  CLI Password (visible, Enter for none): ").strip()
+
+        try:
+            enable = getpass.getpass("  CLI Enable Password (Enter for none): ")
+        except Exception:
+            enable = input("  CLI Enable Password (visible, Enter for none): ").strip()
+
+        # Store so get_device_credentials() returns consistent values
+        self._console_username = username
+        self._console_password = password   # may be empty string
+        self._console_enable   = enable     # may be empty string
+
+        return {
+            'username':      username,
+            'password':      password,
+            'enable_secret': enable,
+        }
 
     def get_parameters_from_user(self):
         """Prompts the user for connection details with validation loops."""
@@ -107,6 +206,38 @@ class ConnectionParameters:
 
         print("\n=== All Parameters Secured ===")
 
+    def get_eve_api_parameters(self):
+        """Prompts the user for EVE-NG web API credentials and the target lab path."""
+        print("\n=== EVE-NG REST API Credentials ===")
+        print("(Used to resolve live Telnet port assignments automatically)")
+
+        while not self._eve_api_user:
+            user_input = input("Enter EVE-NG API Username [admin]: ").strip() or "admin"
+            self._eve_api_user = user_input
+
+        while not self._eve_api_password:
+            try:
+                self._eve_api_password = getpass.getpass(
+                    prompt=f"Enter EVE-NG API Password for {self._eve_api_user}: "
+                )
+            except Exception as e:
+                print(f"Error getting password securely: {e}")
+                self._eve_api_password = input(
+                    f"Enter EVE-NG API Password for {self._eve_api_user} (visible input): "
+                )
+            if not self._eve_api_password:
+                print("Error: Password cannot be empty.")
+                self._eve_api_password = None
+
+        while not self._lab_path:
+            path_input = input(
+                "Enter EVE-NG lab path (e.g. admin/mylab.unl): "
+            ).strip()
+            if path_input:
+                self._lab_path = path_input
+            else:
+                print("Error: Lab path cannot be empty.")
+
     # Properties for read-only access
     @property
     def ssh_host(self):
@@ -135,6 +266,18 @@ class ConnectionParameters:
     @property
     def console_enable(self):
         return self._console_enable
+
+    @property
+    def eve_api_user(self):
+        return self._eve_api_user
+
+    @property
+    def eve_api_password(self):
+        return self._eve_api_password
+
+    @property
+    def lab_path(self):
+        return self._lab_path
 
     def get_device_credentials(self):
         """Returns device credentials as a dictionary for easy passing to device classes."""
