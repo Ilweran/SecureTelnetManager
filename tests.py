@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""
+tests.py — Unit tests for SecureTelnetManager project.
+
+Run with:
+    python3 tests.py
+    python3 -m unittest tests
+"""
+
+import os
+import sys
+import textwrap
+import tempfile
+import unittest
+
+# Ensure the project root is on the path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from eve_ng_api import EVENGApiClient
+from topology_core import (
+    _parse_lldp_cisco,
+    _parse_lldp_arista,
+    _parse_lldp_juniper,
+    parse_lldp,
+    build_api_topology,
+    classify_layers,
+    compute_layout,
+    _GENERIC_HOSTNAMES,
+    LAYER_Y,
+)
+from configure_devices import apply_limit, render_template
+
+
+# ── EVENGApiClient ────────────────────────────────────────────────────────────
+
+class TestExtractTelnetPort(unittest.TestCase):
+    def test_standard_url(self):
+        self.assertEqual(
+            EVENGApiClient._extract_telnet_port('telnet://192.168.0.55:58309'),
+            58309,
+        )
+
+    def test_localhost_url(self):
+        self.assertEqual(
+            EVENGApiClient._extract_telnet_port('telnet://127.0.0.1:32770'),
+            32770,
+        )
+
+    def test_empty_string(self):
+        self.assertIsNone(EVENGApiClient._extract_telnet_port(''))
+
+    def test_non_telnet_url(self):
+        self.assertIsNone(EVENGApiClient._extract_telnet_port('vnc://192.168.0.55:5900'))
+
+    def test_missing_port(self):
+        self.assertIsNone(EVENGApiClient._extract_telnet_port('telnet://192.168.0.55'))
+
+
+# ── LLDP parsers ──────────────────────────────────────────────────────────────
+
+CISCO_SAMPLE = textwrap.dedent("""\
+    SW1#show lldp neighbors detail
+    ------------------------------------------------
+    Local Intf: Gi0/1
+    Chassis id: aabb.cc00.0200
+    Port id: Gi0/0
+    Port Description: GigabitEthernet0/0
+    System Name: SW2
+
+    System Description:
+    Cisco IOS Software
+
+    Time remaining: 110 seconds
+    System Capabilities: B, R
+    Enabled Capabilities: B, R
+    Management Addresses:
+        IP: 10.0.0.2
+
+    Device ID: SW2
+    Interface:  Gi0/1,  Port ID (outgoing port): Gi0/0
+
+    Device ID: SW3
+    Interface:  Gi0/2,  Port ID (outgoing port): Gi0/1
+    """)
+
+ARISTA_SAMPLE = textwrap.dedent("""\
+    LEAF1#show lldp neighbors detail
+    Interface Ethernet1 detected 1 LLDP neighbors:
+
+      Neighbor 50:00:00:d7:ee:0b/Ethernet1, TTL 120 seconds
+        Chassis ID     (MAC address): 50:00:00:d7:ee:0b
+        Port ID        (interface name): "Ethernet1"
+        Port description: Ethernet1
+        System Name: "SPINE1"
+        System Description: "Arista Networks EOS"
+        Time To Live: 120 seconds
+
+    Interface Ethernet2 detected 1 LLDP neighbors:
+
+      Neighbor 50:00:00:d8:ee:0b/Ethernet1, TTL 120 seconds
+        Chassis ID     (MAC address): 50:00:00:d8:ee:0b
+        Port ID        (interface name): "Ethernet2"
+        Port description: Ethernet2
+        System Name: "SPINE2"
+
+    LEAF1#
+    """)
+
+JUNIPER_SAMPLE = textwrap.dedent("""\
+    Local Interface    Parent Interface  Chassis Id          Port info       System Name
+    ge-0/0/0           -                 00:01:02:03:04:05   ge-0/0/1        SPINE1
+    ge-0/0/1           -                 00:01:02:03:04:06   ge-0/0/0        SPINE2
+    """)
+
+
+class TestParseLLDPCisco(unittest.TestCase):
+    def setUp(self):
+        self.result = _parse_lldp_cisco(CISCO_SAMPLE)
+
+    def test_neighbour_count(self):
+        self.assertEqual(len(self.result), 2)
+
+    def test_first_neighbour(self):
+        local_if, remote, remote_if = self.result[0]
+        self.assertEqual(local_if, 'Gi0/1')
+        self.assertEqual(remote, 'SW2')
+        self.assertEqual(remote_if, 'Gi0/0')
+
+    def test_second_neighbour(self):
+        local_if, remote, remote_if = self.result[1]
+        self.assertEqual(local_if, 'Gi0/2')
+        self.assertEqual(remote, 'SW3')
+        self.assertEqual(remote_if, 'Gi0/1')
+
+    def test_empty_input(self):
+        self.assertEqual(_parse_lldp_cisco(''), [])
+
+    def test_no_device_id_marker(self):
+        self.assertEqual(_parse_lldp_cisco('show lldp neighbors\nTotal entries: 0'), [])
+
+
+class TestParseLLDPArista(unittest.TestCase):
+    def setUp(self):
+        self.result = _parse_lldp_arista(ARISTA_SAMPLE)
+
+    def test_neighbour_count(self):
+        self.assertEqual(len(self.result), 2)
+
+    def test_first_neighbour(self):
+        local_if, remote, remote_if = self.result[0]
+        self.assertEqual(local_if, 'Ethernet1')
+        self.assertEqual(remote, 'SPINE1')
+        self.assertEqual(remote_if, 'Ethernet1')
+
+    def test_second_neighbour(self):
+        local_if, remote, remote_if = self.result[1]
+        self.assertEqual(local_if, 'Ethernet2')
+        self.assertEqual(remote, 'SPINE2')
+        self.assertEqual(remote_if, 'Ethernet2')
+
+    def test_empty_input(self):
+        self.assertEqual(_parse_lldp_arista(''), [])
+
+    def test_generic_hostname_format(self):
+        # Devices not yet configured report 'localhost'
+        sample = textwrap.dedent("""\
+            Interface Ethernet1 detected 1 LLDP neighbors:
+
+              Neighbor 50:00:00:aa:bb:cc/Ethernet1, TTL 120 seconds
+                System Name: "localhost"
+                Port ID        (interface name): "Ethernet1"
+            """)
+        result = _parse_lldp_arista(sample)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][1], 'localhost')
+
+
+class TestParseLLDPJuniper(unittest.TestCase):
+    def setUp(self):
+        self.result = _parse_lldp_juniper(JUNIPER_SAMPLE)
+
+    def test_neighbour_count(self):
+        self.assertEqual(len(self.result), 2)
+
+    def test_first_neighbour(self):
+        local_if, remote, remote_if = self.result[0]
+        self.assertEqual(local_if, 'ge-0/0/0')
+        self.assertEqual(remote, 'SPINE1')
+
+    def test_second_neighbour(self):
+        local_if, remote, remote_if = self.result[1]
+        self.assertEqual(local_if, 'ge-0/0/1')
+        self.assertEqual(remote, 'SPINE2')
+
+    def test_empty_input(self):
+        self.assertEqual(_parse_lldp_juniper(''), [])
+
+
+class TestParseLLDPDispatch(unittest.TestCase):
+    def test_routes_arista(self):
+        result = parse_lldp('arista_eos', ARISTA_SAMPLE)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0][1], 'SPINE1')
+
+    def test_routes_cisco_ios(self):
+        result = parse_lldp('cisco_ios', CISCO_SAMPLE)
+        self.assertEqual(len(result), 2)
+
+    def test_routes_cisco_nxos(self):
+        result = parse_lldp('cisco_nxos', CISCO_SAMPLE)
+        self.assertEqual(len(result), 2)
+
+    def test_routes_juniper(self):
+        result = parse_lldp('juniper_junos', JUNIPER_SAMPLE)
+        self.assertEqual(len(result), 2)
+
+    def test_empty_text_returns_empty(self):
+        self.assertEqual(parse_lldp('arista_eos', ''), [])
+        self.assertEqual(parse_lldp('cisco_ios', '   '), [])
+
+
+# ── build_api_topology ────────────────────────────────────────────────────────
+
+class TestBuildApiTopology(unittest.TestCase):
+    def _make_nodes(self, spec):
+        """spec: {name: {iface_name: net_id, ...}, ...}"""
+        nodes = []
+        for name, ifaces in spec.items():
+            interfaces = [
+                {'name': ifname, 'network_id': nid}
+                for ifname, nid in ifaces.items()
+            ]
+            nodes.append({'name': name, 'interfaces': interfaces})
+        return nodes
+
+    def test_simple_p2p(self):
+        nodes = self._make_nodes({
+            'SPINE1': {'Ethernet1': 1},
+            'LEAF1':  {'Ethernet1': 1},
+        })
+        links = build_api_topology(nodes)
+        self.assertEqual(len(links), 1)
+        names = {links[0]['src_name'], links[0]['dst_name']}
+        self.assertEqual(names, {'SPINE1', 'LEAF1'})
+
+    def test_full_leaf_spine(self):
+        # 2 spines × 4 leaves = 8 links
+        nodes = self._make_nodes({
+            'SPINE1': {'Eth1': 1, 'Eth2': 3, 'Eth3': 5, 'Eth4': 7},
+            'SPINE2': {'Eth1': 2, 'Eth2': 4, 'Eth3': 6, 'Eth4': 8},
+            'LEAF1':  {'Eth1': 1, 'Eth2': 2},
+            'LEAF2':  {'Eth1': 3, 'Eth2': 4},
+            'LEAF3':  {'Eth1': 5, 'Eth2': 6},
+            'LEAF4':  {'Eth1': 7, 'Eth2': 8},
+        })
+        links = build_api_topology(nodes)
+        self.assertEqual(len(links), 8)
+
+    def test_unconnected_interfaces_ignored(self):
+        # network_id == 0 means unconnected
+        nodes = self._make_nodes({
+            'SW1': {'Eth1': 1, 'Eth2': 0},
+            'SW2': {'Eth1': 1, 'Eth2': 0},
+        })
+        links = build_api_topology(nodes)
+        self.assertEqual(len(links), 1)
+
+    def test_no_interfaces(self):
+        nodes = [{'name': 'SW1', 'interfaces': []},
+                 {'name': 'SW2', 'interfaces': []}]
+        self.assertEqual(build_api_topology(nodes), [])
+
+    def test_interface_names_preserved(self):
+        nodes = self._make_nodes({
+            'A': {'Ethernet3': 99},
+            'B': {'Ethernet7': 99},
+        })
+        links = build_api_topology(nodes)
+        self.assertEqual(len(links), 1)
+        src_if = links[0]['src_if'] if links[0]['src_name'] == 'A' else links[0]['dst_if']
+        self.assertEqual(src_if, 'Ethernet3')
+
+
+# ── classify_layers ───────────────────────────────────────────────────────────
+
+class TestClassifyLayers(unittest.TestCase):
+    def _make_graph(self, node_names, edges=None):
+        import networkx as nx
+        G = nx.Graph()
+        for n in node_names:
+            G.add_node(n, layer='unknown')
+        for u, v in (edges or []):
+            G.add_edge(u, v)
+        return G
+
+    def test_spine_pattern(self):
+        G = self._make_graph(['SPINE1', 'SPINE2', 'LEAF1'])
+        classify_layers(G)
+        self.assertEqual(G.nodes['SPINE1']['layer'], 'core')
+        self.assertEqual(G.nodes['SPINE2']['layer'], 'core')
+
+    def test_leaf_pattern(self):
+        G = self._make_graph(['LEAF1', 'LEAF2'])
+        classify_layers(G)
+        self.assertEqual(G.nodes['LEAF1']['layer'], 'access')
+        self.assertEqual(G.nodes['LEAF2']['layer'], 'access')
+
+    def test_core_pattern(self):
+        G = self._make_graph(['CR1', 'CORE-SW'])
+        classify_layers(G)
+        self.assertEqual(G.nodes['CR1']['layer'], 'core')
+        self.assertEqual(G.nodes['CORE-SW']['layer'], 'core')
+
+    def test_distribution_pattern(self):
+        G = self._make_graph(['DS1', 'DIST-SW'])
+        classify_layers(G)
+        self.assertEqual(G.nodes['DS1']['layer'], 'distribution')
+        self.assertEqual(G.nodes['DIST-SW']['layer'], 'distribution')
+
+    def test_degree_heuristic_fallback(self):
+        # No name patterns → degree heuristic. Core threshold requires max_degree >= 4.
+        # A and B each connect to 4 leaves → degree 4 (max); leaves have degree 2.
+        G = self._make_graph(
+            ['A', 'B', 'C', 'D', 'E', 'F'],
+            edges=[('A', 'C'), ('A', 'D'), ('A', 'E'), ('A', 'F'),
+                   ('B', 'C'), ('B', 'D'), ('B', 'E'), ('B', 'F')],
+        )
+        classify_layers(G)
+        # max_degree == 4 → threshold == 3; A and B (degree 4) → core
+        self.assertEqual(G.nodes['A']['layer'], 'core')
+        self.assertEqual(G.nodes['B']['layer'], 'core')
+        # C/D/E/F have degree 2 → distribution
+        self.assertEqual(G.nodes['C']['layer'], 'distribution')
+
+    def test_returns_layer_set(self):
+        G = self._make_graph(['SPINE1', 'LEAF1'])
+        layers = classify_layers(G)
+        self.assertIn('core', layers)
+        self.assertIn('access', layers)
+
+
+# ── compute_layout ────────────────────────────────────────────────────────────
+
+class TestComputeLayout(unittest.TestCase):
+    def _make_classified_graph(self):
+        import networkx as nx
+        G = nx.Graph()
+        G.add_node('SPINE1', layer='core')
+        G.add_node('SPINE2', layer='core')
+        G.add_node('LEAF1',  layer='access')
+        G.add_node('LEAF2',  layer='access')
+        G.add_edge('SPINE1', 'LEAF1')
+        G.add_edge('SPINE1', 'LEAF2')
+        G.add_edge('SPINE2', 'LEAF1')
+        G.add_edge('SPINE2', 'LEAF2')
+        return G
+
+    def test_all_nodes_have_positions(self):
+        G = self._make_classified_graph()
+        pos = compute_layout(G)
+        for node in G.nodes:
+            self.assertIn(node, pos)
+            x, y = pos[node]
+            self.assertIsInstance(x, float)
+            self.assertIsInstance(y, float)
+
+    def test_spine_above_leaf(self):
+        G = self._make_classified_graph()
+        pos = compute_layout(G)
+        spine_y = pos['SPINE1'][1]
+        leaf_y  = pos['LEAF1'][1]
+        self.assertGreater(spine_y, leaf_y)
+
+    def test_x_positions_in_unit_interval(self):
+        G = self._make_classified_graph()
+        pos = compute_layout(G)
+        for node, (x, y) in pos.items():
+            self.assertGreater(x, 0.0)
+            self.assertLess(x, 1.0)
+
+    def test_same_layer_nodes_different_x(self):
+        G = self._make_classified_graph()
+        pos = compute_layout(G)
+        self.assertNotEqual(pos['SPINE1'][0], pos['SPINE2'][0])
+        self.assertNotEqual(pos['LEAF1'][0],  pos['LEAF2'][0])
+
+
+# ── Generic hostname filter ───────────────────────────────────────────────────
+
+class TestGenericHostnames(unittest.TestCase):
+    def test_localhost_is_generic(self):
+        self.assertIn('localhost', _GENERIC_HOSTNAMES)
+
+    def test_real_names_not_generic(self):
+        for name in ('SPINE1', 'LEAF2', 'SW-CORE-01', 'R1'):
+            self.assertNotIn(name.lower(), _GENERIC_HOSTNAMES)
+
+
+# ── configure_devices helpers ─────────────────────────────────────────────────
+
+DEVICES = [
+    {'name': 'SW1', 'vendor': 'cisco_ios'},
+    {'name': 'SW2', 'vendor': 'cisco_ios'},
+    {'name': 'R1',  'vendor': 'cisco_ios'},
+]
+
+
+class TestApplyLimit(unittest.TestCase):
+    def test_all_returns_all(self):
+        result = apply_limit(DEVICES, 'all')
+        self.assertEqual(len(result), 3)
+
+    def test_all_case_insensitive(self):
+        self.assertEqual(len(apply_limit(DEVICES, 'ALL')), 3)
+        self.assertEqual(len(apply_limit(DEVICES, 'All')), 3)
+
+    def test_single_device(self):
+        result = apply_limit(DEVICES, 'SW1')
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['name'], 'SW1')
+
+    def test_multiple_devices(self):
+        result = apply_limit(DEVICES, 'SW1,R1')
+        names = {d['name'] for d in result}
+        self.assertEqual(names, {'SW1', 'R1'})
+
+    def test_whitespace_ignored(self):
+        result = apply_limit(DEVICES, ' SW1 , SW2 ')
+        self.assertEqual(len(result), 2)
+
+    def test_unknown_name_warned_skipped(self):
+        # Unknown name is skipped; known names still returned
+        result = apply_limit(DEVICES, 'SW1,NONEXISTENT')
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['name'], 'SW1')
+
+    def test_order_preserved(self):
+        result = apply_limit(DEVICES, 'R1,SW1')
+        self.assertEqual(result[0]['name'], 'R1')
+        self.assertEqual(result[1]['name'], 'SW1')
+
+
+class TestRenderTemplate(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def _write_template(self, content):
+        path = os.path.join(self.tmpdir, 'test.j2')
+        with open(path, 'w') as f:
+            f.write(content)
+        return path
+
+    def test_basic_substitution(self):
+        tmpl = self._write_template('hostname {{ device.hostname }}')
+        result = render_template(tmpl, {'hostname': 'SW1'})
+        self.assertEqual(result, ['hostname SW1'])
+
+    def test_blank_lines_stripped(self):
+        tmpl = self._write_template('line1\n\n\nline2\n\n')
+        result = render_template(tmpl, {})
+        self.assertEqual(result, ['line1', 'line2'])
+
+    def test_loop_rendering(self):
+        tmpl = self._write_template(
+            '{% for v in device.vlans %}vlan {{ v }}{% endfor %}'
+        )
+        result = render_template(tmpl, {'vlans': [10, 20, 30]})
+        self.assertEqual(result, ['vlan 10vlan 20vlan 30'])
+
+    def test_file_not_found_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            render_template('/nonexistent/path.j2', {})
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
