@@ -166,6 +166,11 @@ hostname {{ device.hostname }}
 dns domain {{ device.ip_domain_name }}
 {% endif %}
 !
+{% for vlan in device.vlans %}
+vlan {{ vlan.id }}
+   name {{ vlan.name }}
+!
+{% endfor %}
 {% if device.loopback0.ip %}
 interface Loopback0
    ip address {{ device.loopback0.ip }}/32
@@ -456,11 +461,35 @@ class LabWizard:
         print("  Use the numbered menu to build each device's configuration.")
         print("  Select [7] to move to the next device when done with it.")
         print("=" * 60)
+
+        # ── Node selection ────────────────────────────────────────────────────
+        print("\n  Which nodes do you want to configure?")
+        for i, node in enumerate(self.configurable_nodes, 1):
+            print("    [{}] {}".format(i, node['name']))
+        print()
+        while True:
+            raw = input(
+                "  Enter numbers (e.g. 1,3) or 'all' [all]: "
+            ).strip().lower() or 'all'
+            if raw == 'all':
+                selected = list(self.configurable_nodes)
+                break
+            try:
+                indices = [int(x.strip()) - 1 for x in raw.split(',') if x.strip()]
+                selected = [self.configurable_nodes[i] for i in indices
+                            if 0 <= i < len(self.configurable_nodes)]
+                if selected:
+                    break
+            except (ValueError, IndexError):
+                pass
+            print("  x Invalid selection — enter numbers from the list above, or 'all'.")
+
+        print("\n  Configuring: {}".format(', '.join(n['name'] for n in selected)))
         input("\nPress Enter to begin ...")
 
         self.yaml_entries = []
-        total = len(self.configurable_nodes)
-        for i, node in enumerate(self.configurable_nodes, 1):
+        total = len(selected)
+        for i, node in enumerate(selected, 1):
             print("\n\n  [ Device {}/{} ]".format(i, total))
             cfg = self._configure_device(node)
             if cfg is _QUIT:

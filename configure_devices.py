@@ -270,9 +270,9 @@ def main():
 
     # ── Credentials ───────────────────────────────────────────────────────────
     params = ConnectionParameters()
-    params.get_parameters_from_user()
-    params.get_eve_api_parameters()
-    device_creds = params.get_device_credentials()
+    params.get_ssh_parameters()
+    params.get_eve_api_credentials()          # lab path comes from YAML, not prompted
+    device_creds = params.get_cli_credentials_optional()
 
     # ── SSH connection ────────────────────────────────────────────────────────
     session = SecureTelnetManager(
