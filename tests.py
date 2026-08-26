@@ -29,6 +29,7 @@ from topology_core import (
     LAYER_Y,
 )
 from configure_devices import apply_limit, render_template
+from wizard_core import LabWizard, VENDOR_BLOCKS
 
 
 # ── EVENGApiClient ────────────────────────────────────────────────────────────
@@ -452,24 +453,221 @@ class TestRenderTemplate(unittest.TestCase):
 
     def test_basic_substitution(self):
         tmpl = self._write_template('hostname {{ device.hostname }}')
-        result = render_template(tmpl, {'hostname': 'SW1'})
+        result = render_template(tmpl, {'hostname': 'SW1'}, {})
         self.assertEqual(result, ['hostname SW1'])
 
     def test_blank_lines_stripped(self):
         tmpl = self._write_template('line1\n\n\nline2\n\n')
-        result = render_template(tmpl, {})
+        result = render_template(tmpl, {}, {})
         self.assertEqual(result, ['line1', 'line2'])
 
     def test_loop_rendering(self):
         tmpl = self._write_template(
             '{% for v in device.vlans %}vlan {{ v }}{% endfor %}'
         )
-        result = render_template(tmpl, {'vlans': [10, 20, 30]})
+        result = render_template(tmpl, {'vlans': [10, 20, 30]}, {})
         self.assertEqual(result, ['vlan 10vlan 20vlan 30'])
 
     def test_file_not_found_raises(self):
         with self.assertRaises(FileNotFoundError):
-            render_template('/nonexistent/path.j2', {})
+            render_template('/nonexistent/path.j2', {}, {})
+
+
+# ── LabWizard._validate_vlan_id ───────────────────────────────────────────────
+
+class TestValidateVlanId(unittest.TestCase):
+
+    def _ok(self, vid, vendor=None):
+        valid, _ = LabWizard._validate_vlan_id(vid, vendor)
+        return valid
+
+    def _msg(self, vid, vendor=None):
+        _, reason = LabWizard._validate_vlan_id(vid, vendor)
+        return reason
+
+    # ── Boundary checks (vendor-agnostic) ──────────────────────────────────
+
+    def test_below_range_rejected(self):
+        self.assertFalse(self._ok(0))
+
+    def test_above_range_rejected(self):
+        self.assertFalse(self._ok(4095))
+
+    def test_min_valid_no_vendor(self):
+        self.assertTrue(self._ok(1))
+
+    def test_max_valid_no_vendor(self):
+        self.assertTrue(self._ok(4094))
+
+    # ── Cisco IOS / NX-OS rules ────────────────────────────────────────────
+
+    def test_cisco_vlan1_rejected(self):
+        self.assertFalse(self._ok(1, 'cisco_ios'))
+        self.assertFalse(self._ok(1, 'cisco_nxos'))
+
+    def test_cisco_reserved_1002_rejected(self):
+        for vid in (1002, 1003, 1004, 1005):
+            with self.subTest(vid=vid):
+                self.assertFalse(self._ok(vid, 'cisco_ios'))
+
+    def test_cisco_normal_range_valid(self):
+        for vid in (2, 100, 1001):
+            with self.subTest(vid=vid):
+                self.assertTrue(self._ok(vid, 'cisco_ios'))
+
+    def test_cisco_extended_range_valid(self):
+        for vid in (1006, 2000, 4094):
+            with self.subTest(vid=vid):
+                self.assertTrue(self._ok(vid, 'cisco_ios'))
+
+    def test_cisco_reason_message_populated(self):
+        _, reason = LabWizard._validate_vlan_id(1003, 'cisco_ios')
+        self.assertIn('1002', reason)
+
+    # ── Arista / Juniper: no extra restrictions ─────────────────────────────
+
+    def test_arista_vlan1_allowed(self):
+        self.assertTrue(self._ok(1, 'arista_eos'))
+
+    def test_arista_reserved_range_allowed(self):
+        self.assertTrue(self._ok(1003, 'arista_eos'))
+
+    def test_juniper_full_range_valid(self):
+        self.assertTrue(self._ok(1, 'juniper_junos'))
+        self.assertTrue(self._ok(4094, 'juniper_junos'))
+
+
+# ── vlan_groups template rendering ───────────────────────────────────────────
+
+class TestVlanGroups(unittest.TestCase):
+    """Verify that shared.vlan_groups scopes VLANs to the correct devices."""
+
+    def _render(self, vendor, device_name, global_vlans, vlan_groups, extra_vlans=None):
+        import jinja2
+        tmpl = jinja2.Template(VENDOR_BLOCKS[vendor])
+        device = {
+            'vendor':      vendor,
+            'hostname':    device_name,
+            'name':        device_name,
+            'device_type': 'switch',
+            'loopback0':   {'ip': '', 'mask': '255.255.255.255'},
+            'routing':     {'protocol': 'none'},
+            'extra_vlans': extra_vlans or [],
+            'port_channels': [],
+            'vpc':         {'role_priority': 10, 'keepalive_source': '',
+                            'keepalive_destination': '', 'peer_link_interfaces': []},
+        }
+        shared = {
+            'ip_domain_name':   '',
+            'ip_domain_lookup': False,
+            'ntp':              {'servers': []},
+            'vlans':            global_vlans,
+            'vlan_groups':      vlan_groups,
+            'spanning_tree':    {'mode': 'none'},
+            'vtp':              {'mode': 'off', 'domain': ''},
+            'vpc_domains':      [],
+            'unused_ports':     {'access_port_range': '', 'parking_vlan': 999,
+                                 'shutdown': True, 'description': ''},
+        }
+        rendered = tmpl.render(device=device, shared=shared)
+        return [l.strip() for l in rendered.split('\n') if l.strip()]
+
+    def _vlan_lines(self, lines):
+        """Return the set of 'vlan N' lines from rendered output."""
+        return {l for l in lines if l.startswith('vlan ')}
+
+    # ── Cisco IOS ─────────────────────────────────────────────────────────────
+
+    def test_ios_global_vlan_rendered_for_all(self):
+        lines = self._render('cisco_ios', 'SW1',
+                             global_vlans=[{'id': 10, 'name': 'MGMT'}],
+                             vlan_groups=[])
+        self.assertIn('vlan 10', self._vlan_lines(lines))
+
+    def test_ios_group_vlan_rendered_for_member(self):
+        groups = [{'name': 'Block1', 'devices': ['SW1'], 'vlans': [{'id': 20, 'name': 'DATA'}]}]
+        lines = self._render('cisco_ios', 'SW1', global_vlans=[], vlan_groups=groups)
+        self.assertIn('vlan 20', self._vlan_lines(lines))
+
+    def test_ios_group_vlan_not_rendered_for_nonmember(self):
+        groups = [{'name': 'Block1', 'devices': ['SW1'], 'vlans': [{'id': 20, 'name': 'DATA'}]}]
+        lines = self._render('cisco_ios', 'SW2', global_vlans=[], vlan_groups=groups)
+        self.assertNotIn('vlan 20', self._vlan_lines(lines))
+
+    def test_ios_global_and_group_both_rendered(self):
+        groups = [{'name': 'Block1', 'devices': ['SW1'], 'vlans': [{'id': 30, 'name': 'VOICE'}]}]
+        lines = self._render('cisco_ios', 'SW1',
+                             global_vlans=[{'id': 10, 'name': 'MGMT'}],
+                             vlan_groups=groups)
+        vlan_lines = self._vlan_lines(lines)
+        self.assertIn('vlan 10', vlan_lines)
+        self.assertIn('vlan 30', vlan_lines)
+
+    # ── Cisco NX-OS ───────────────────────────────────────────────────────────
+
+    def test_nxos_group_vlan_rendered_for_member(self):
+        groups = [{'name': 'Block1', 'devices': ['LEAF1'], 'vlans': [{'id': 100, 'name': 'SERVERS'}]}]
+        lines = self._render('cisco_nxos', 'LEAF1', global_vlans=[], vlan_groups=groups)
+        self.assertIn('vlan 100', self._vlan_lines(lines))
+
+    def test_nxos_group_vlan_not_rendered_for_nonmember(self):
+        groups = [{'name': 'Block1', 'devices': ['LEAF1'], 'vlans': [{'id': 100, 'name': 'SERVERS'}]}]
+        lines = self._render('cisco_nxos', 'LEAF2', global_vlans=[], vlan_groups=groups)
+        self.assertNotIn('vlan 100', self._vlan_lines(lines))
+
+    # ── Arista EOS ────────────────────────────────────────────────────────────
+
+    def test_arista_group_vlan_rendered_for_member(self):
+        groups = [{'name': 'Block1', 'devices': ['LEAF1'], 'vlans': [{'id': 200, 'name': 'PROD'}]}]
+        lines = self._render('arista_eos', 'LEAF1', global_vlans=[], vlan_groups=groups)
+        self.assertIn('vlan 200', self._vlan_lines(lines))
+
+    def test_arista_group_vlan_not_rendered_for_nonmember(self):
+        groups = [{'name': 'Block1', 'devices': ['LEAF1'], 'vlans': [{'id': 200, 'name': 'PROD'}]}]
+        lines = self._render('arista_eos', 'LEAF2', global_vlans=[], vlan_groups=groups)
+        self.assertNotIn('vlan 200', self._vlan_lines(lines))
+
+    # ── Juniper JunOS ─────────────────────────────────────────────────────────
+
+    def test_juniper_group_vlan_rendered_for_member(self):
+        groups = [{'name': 'Block1', 'devices': ['QFX1'], 'vlans': [{'id': 50, 'name': 'DMZ'}]}]
+        lines = self._render('juniper_junos', 'QFX1', global_vlans=[], vlan_groups=groups)
+        self.assertTrue(any('set vlans DMZ vlan-id 50' in l for l in lines))
+
+    def test_juniper_group_vlan_not_rendered_for_nonmember(self):
+        groups = [{'name': 'Block1', 'devices': ['QFX1'], 'vlans': [{'id': 50, 'name': 'DMZ'}]}]
+        lines = self._render('juniper_junos', 'QFX2', global_vlans=[], vlan_groups=groups)
+        self.assertFalse(any('set vlans DMZ vlan-id 50' in l for l in lines))
+
+    def test_juniper_global_and_group_both_rendered(self):
+        groups = [{'name': 'Block1', 'devices': ['QFX1'], 'vlans': [{'id': 50, 'name': 'DMZ'}]}]
+        lines = self._render('juniper_junos', 'QFX1',
+                             global_vlans=[{'id': 10, 'name': 'MGMT'}],
+                             vlan_groups=groups)
+        self.assertTrue(any('set vlans MGMT vlan-id 10' in l for l in lines))
+        self.assertTrue(any('set vlans DMZ vlan-id 50' in l for l in lines))
+
+    # ── Multiple groups ───────────────────────────────────────────────────────
+
+    def test_device_in_multiple_groups_sees_all_vlans(self):
+        groups = [
+            {'name': 'BlockA', 'devices': ['SW1', 'SW2'], 'vlans': [{'id': 10, 'name': 'VLAN10'}]},
+            {'name': 'BlockB', 'devices': ['SW1'],        'vlans': [{'id': 20, 'name': 'VLAN20'}]},
+        ]
+        lines = self._render('cisco_ios', 'SW1', global_vlans=[], vlan_groups=groups)
+        vlan_lines = self._vlan_lines(lines)
+        self.assertIn('vlan 10', vlan_lines)
+        self.assertIn('vlan 20', vlan_lines)
+
+    def test_other_device_only_sees_its_group_vlan(self):
+        groups = [
+            {'name': 'BlockA', 'devices': ['SW1', 'SW2'], 'vlans': [{'id': 10, 'name': 'VLAN10'}]},
+            {'name': 'BlockB', 'devices': ['SW1'],        'vlans': [{'id': 20, 'name': 'VLAN20'}]},
+        ]
+        lines = self._render('cisco_ios', 'SW2', global_vlans=[], vlan_groups=groups)
+        vlan_lines = self._vlan_lines(lines)
+        self.assertIn('vlan 10', vlan_lines)
+        self.assertNotIn('vlan 20', vlan_lines)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

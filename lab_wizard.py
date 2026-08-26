@@ -26,6 +26,7 @@ def main():
     wizard.fetch_template_metadata()
     wizard.select_lab()
     wizard.discover_nodes()
+    wizard.run_shared_wizard()
     wizard.run_device_wizard()
     wizard.review_and_save_yaml()
     wizard.review_and_save_template()

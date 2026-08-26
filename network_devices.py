@@ -70,15 +70,19 @@ class GenericNetworkDevice(ABC):
             return ""
 
     def apply_configuration(self, config_lines):
-        """Standard workflow to push config."""
+        """Push config lines; return the number of lines rejected by the device."""
+        rejected = 0
         self.enter_config_mode()
         for line in config_lines:
             if line.strip():
                 print(f"  → {line}")
                 response = self.send_command(line)
                 if "error" in response.lower() or "invalid" in response.lower():
-                    print(f"    ⚠ Warning: Command may have failed")
+                    detail = response.strip().splitlines()[-1] if response.strip() else "device rejected"
+                    print(f"    ✗ Rejected: {detail}")
+                    rejected += 1
         self.exit_config_mode()
+        return rejected
 
 # =============================================================================
 # CISCO IOS DEVICE

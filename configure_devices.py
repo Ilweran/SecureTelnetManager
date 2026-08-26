@@ -99,6 +99,7 @@ def load_wizard_config(yaml_path):
     lab    = doc.get('lab', {})
     lab_path  = lab.get('path', '')
     eve_host  = lab.get('eve_host', '')
+    shared    = doc.get('shared', {})
     devices   = doc.get('devices', [])
 
     if not lab_path:
@@ -111,7 +112,7 @@ def load_wizard_config(yaml_path):
         logger.error("YAML contains no devices")
         sys.exit(1)
 
-    return lab_path, eve_host, devices
+    return lab_path, eve_host, shared, devices
 
 # ── Device filtering ──────────────────────────────────────────────────────────
 
@@ -159,16 +160,15 @@ def enrich_ports(devices, api_client, lab_path):
 
 # ── Template rendering ────────────────────────────────────────────────────────
 
-def render_template(template_path, device_dict):
-    """Render the Jinja2 template with device=device_dict.
+def render_template(template_path, device_dict, shared_dict):
+    """Render the Jinja2 template with device=device_dict and shared=shared_dict.
 
-    The wizard-generated template uses {{ device.hostname }}, {{ device.vlans }},
-    etc.  Returns a list of non-blank config lines.
+    Returns a list of non-blank config lines.
     """
     try:
         with open(template_path) as f:
             tmpl = jinja2.Template(f.read())
-        lines = tmpl.render(device=device_dict).split('\n')
+        lines = tmpl.render(device=device_dict, shared=shared_dict).split('\n')
         return [l for l in lines if l.strip()]
     except FileNotFoundError:
         logger.error("Template not found: {}".format(template_path))
@@ -179,17 +179,20 @@ def render_template(template_path, device_dict):
 
 # ── Per-device configuration ──────────────────────────────────────────────────
 
-def configure_single_device(session, device, device_creds, template_path):
+def configure_single_device(session, device, device_creds, template_path, shared_dict):
     """Connect, authenticate, render template, apply config for one device.
 
-    Returns True on success, False on any error.
+    Returns (ok: bool, rejected: int).
+      ok=True, rejected=0  — fully successful
+      ok=True, rejected>0  — connected and applied, but N lines were rejected by the device
+      ok=False, rejected=0 — connection / auth / render failure (no commands sent)
     """
     name     = device['name']
     tcp_port = device.get('tcpport')
 
     if not tcp_port:
         logger.warning("[{}] No TCP port — skipping".format(name))
-        return False
+        return False, 0
 
     logger.info("[{}] Starting configuration on port {}".format(name, tcp_port))
 
@@ -212,37 +215,48 @@ def configure_single_device(session, device, device_creds, template_path):
             device_obj.dev_data.get('detection_confidence', 'N/A')
         ))
 
-        config_lines = render_template(template_path, device)
+        config_lines = render_template(template_path, device, shared_dict)
         logger.info("[{}] Applying {} config lines ...".format(name, len(config_lines)))
-        device_obj.apply_configuration(config_lines)
+        rejected = device_obj.apply_configuration(config_lines)
 
-        print("  + [{}] Configuration applied successfully".format(name))
-        logger.info("[{}] Done".format(name))
-        return True
+        if rejected:
+            print("  ~ [{}] Applied with {} rejected command(s) — review log".format(name, rejected))
+            logger.warning("[{}] {} of {} line(s) rejected by device".format(
+                name, rejected, len(config_lines)))
+        else:
+            print("  + [{}] Configuration applied successfully".format(name))
+            logger.info("[{}] Done".format(name))
+        return True, rejected
 
     except Exception as e:
         print("  x [{}] Failed: {}".format(name, e))
         logger.error("[{}] Failed: {}".format(name, e), exc_info=True)
-        return False
+        return False, 0
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 
 def print_summary(results):
-    total      = len(results)
-    successful = sum(1 for _, ok in results if ok)
-    failed     = total - successful
+    """results: list of (name, ok, rejected) tuples."""
+    total    = len(results)
+    success  = [(n, r) for n, ok, r in results if ok and r == 0]
+    partial  = [(n, r) for n, ok, r in results if ok and r  > 0]
+    failed   = [n       for n, ok, r in results if not ok]
 
     print("\n" + "=" * 60)
     print("  Configuration Summary")
     print("=" * 60)
-    print("  Total:      {}".format(total))
-    print("  Successful: {} +".format(successful))
-    print("  Failed:     {} x".format(failed))
+    print("  Total:    {}".format(total))
+    print("  OK:       {} +".format(len(success)))
+    print("  Partial:  {} ~  (connected; some commands rejected)".format(len(partial)))
+    print("  Failed:   {} x  (connection / auth / render error)".format(len(failed)))
+    if partial:
+        print("\n  Partial devices (commands rejected):")
+        for name, rejected in partial:
+            print("    ~ {} ({} line(s) rejected — check log)".format(name, rejected))
     if failed:
         print("\n  Failed devices:")
-        for name, ok in results:
-            if not ok:
-                print("    - {}".format(name))
+        for name in failed:
+            print("    x {}".format(name))
     print("\n  Log: {}".format(LOG_FILE))
     print("=" * 60)
 
@@ -264,7 +278,7 @@ def main():
     print("  Template : {}".format(template_path))
 
     # ── Load config ───────────────────────────────────────────────────────────
-    lab_path, eve_host, all_devices = load_wizard_config(yaml_path)
+    lab_path, eve_host, shared, all_devices = load_wizard_config(yaml_path)
     devices = apply_limit(all_devices, limit_str)
     logger.info("{} device(s) selected after limit filter".format(len(devices)))
 
@@ -306,15 +320,16 @@ def main():
     try:
         for i, device in enumerate(devices, 1):
             print("\n[{}/{}] {}".format(i, total, device['name']))
-            ok = configure_single_device(session, device, device_creds, template_path)
-            results.append((device['name'], ok))
+            ok, rejected = configure_single_device(
+                session, device, device_creds, template_path, shared)
+            results.append((device['name'], ok, rejected))
             if i < total:
                 time.sleep(INTER_DEVICE_DELAY)
     finally:
         session.close_connections()
 
     print_summary(results)
-    sys.exit(0 if all(ok for _, ok in results) else 1)
+    sys.exit(0 if all(ok and r == 0 for _, ok, r in results) else 1)
 
 
 if __name__ == '__main__':
