@@ -27,7 +27,7 @@ Cisco IOS/IOS-XE, Cisco NX-OS, Juniper Junos, and Arista EOS are all supported b
 
 ## Why this exists
 
-EVE-NG labs expose each node's console as a raw Telnet port on the EVE-NG host, normally reachable only from inside the management network. Rather than opening Telnet to every engineer's workstation, this project tunnels Telnet through a single SSH hop (e.g. a jump host or the EVE-NG host itself) and layers three purpose-built pipelines on top of that secure channel:
+EVE-NG labs expose each node's console as a raw Telnet port on the EVE-NG host, normally reachable only from inside the management network. Rather than opening unencrypted Telnet connections to every virtual device's CLI in the lab, this project tunnels all Telnet connections through a single SSH hop (e.g. a jump host or the EVE-NG host itself) and layers three purpose-built pipelines on top of that secure channel:
 
 1. **See** the lab — pull real topology (API-reported links + LLDP) and render a layered diagram.
 2. **Describe** the lab — an interactive wizard turns operator answers into a reusable YAML config and Jinja2 template, per vendor.
