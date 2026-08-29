@@ -7,7 +7,9 @@ Imported by topology_discovery.py (entry point).
 
 import os
 import re
+import io
 import sys
+import base64
 import logging
 from datetime import datetime
 
@@ -22,6 +24,8 @@ try:
     matplotlib.use('Agg')       # headless — works without a display
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
+    import matplotlib.image as mpimg
+    from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 except ImportError:
     print("ERROR: matplotlib is required.  Run: pip3 install matplotlib")
     sys.exit(1)
@@ -87,6 +91,131 @@ LAYER_LABELS = {
     'access':       'Access / Leaf',
     'unknown':      'Unknown',
 }
+
+# Fallback icon filename keyed by (vendor, device_type), used only when
+# EVE-NG's own 'icon' field is missing or names a file we don't have locally.
+# Verified against a real assets/eve_icons/ mirror (fetch_icons.py) pulled
+# from a live EVE-NG server — these are actual filenames from that server's
+# icon set, preferring vendor-specific icons over generic ones where available.
+ICON_FALLBACK_MAP = {
+    ('cisco_ios',     'router'):    'Router.png',
+    ('cisco_ios',     'l2_switch'): 'Switch.png',
+    ('cisco_ios',     'l3_switch'): 'Switch L3.png',
+    ('cisco_ios',     'switch'):    'Switch.png',
+    ('cisco_nxos',    'switch'):    'Nexus7K.png',
+    ('cisco_asa',     'firewall'):  'ASA.png',
+    ('juniper_junos', 'router'):    'JuniperMX.png',
+    ('juniper_junos', 'switch'):    'JunipervQFXre.png',
+    ('juniper_junos', 'firewall'):  'JuniperSRX.png',
+    ('arista_eos',    'switch'):    'AristaSW.png',
+    ('paloalto',      'firewall'):  'PaloAlto.png',
+    ('fortinet',      'firewall'):  'Forti_FGT.png',
+    ('linux',         'server'):    'Server_Linux.png',
+    ('linux',         'container'): 'Linux.png',   # no dedicated Docker PNG on this server
+    ('linux',         'pc'):        'Desktop_linux.png',
+    ('windows',       'server'):    'Winserver.png',
+}
+
+# Last-resort fallback icon, tried when nothing else resolves. This EVE-NG
+# server's icon set has no plain "Generic.png" — Router.png is the closest
+# neutral "network device" icon and is present on every EVE-NG install.
+GENERIC_ICON_FILENAME = 'Router.png'
+
+
+def resolve_icon_path(node_attrs, icons_dir):
+    """Resolve the local PNG icon file for one node.
+
+    Priority:
+      1. EVE-NG's own 'icon' field, if icons_dir/<icon> exists.
+      2. ICON_FALLBACK_MAP[(vendor, device_type)], if that file exists.
+      3. GENERIC_ICON_FILENAME, if it exists.
+      4. None — caller falls back to the legacy colored-dot rendering for
+         this node only.
+
+    node_attrs: dict-like with optional 'icon', 'vendor', 'device_type' keys.
+    icons_dir:  local directory path (may not exist at all — handled).
+    """
+    if not icons_dir or not os.path.isdir(icons_dir):
+        return None
+
+    icon_name = (node_attrs.get('icon') or '').strip()
+    if icon_name:
+        candidate = os.path.join(icons_dir, icon_name)
+        if os.path.isfile(candidate):
+            return candidate
+
+    key = (node_attrs.get('vendor', 'unknown'), node_attrs.get('device_type', 'unknown'))
+    fallback_name = ICON_FALLBACK_MAP.get(key)
+    if fallback_name:
+        candidate = os.path.join(icons_dir, fallback_name)
+        if os.path.isfile(candidate):
+            return candidate
+
+    generic = os.path.join(icons_dir, GENERIC_ICON_FILENAME)
+    return generic if os.path.isfile(generic) else None
+
+
+_NESTED_SVG_IMAGE_RE = re.compile(
+    r'((?:xlink:)?href)="data:image/svg\+xml;base64,([^"]+)"')
+
+
+def _svg_bytes_to_png_bytes(svg_bytes, target_px=160):
+    """Rasterize raw SVG bytes to PNG bytes via svglib+reportlab."""
+    from svglib.svglib import svg2rlg
+    from reportlab.graphics import renderPM
+
+    drawing = svg2rlg(io.BytesIO(svg_bytes))
+    if not drawing.width or not drawing.height:
+        raise ValueError("SVG has no intrinsic size")
+
+    scale = target_px / max(drawing.width, drawing.height)
+    drawing.width  *= scale
+    drawing.height *= scale
+    drawing.scale(scale, scale)
+
+    buf = io.BytesIO()
+    renderPM.drawToFile(drawing, buf, fmt='PNG')
+    return buf.getvalue()
+
+
+def _inline_nested_svg_data_uris(svg_text):
+    """Replace any <image href="data:image/svg+xml;base64,..."> with an
+    equivalent rasterized PNG data URI.
+
+    svglib can rasterize an <image> that embeds a raster format (PNG/JPEG)
+    but not one that embeds another *SVG document* — a real pattern in
+    EVE-NG's icon set (e.g. the Tux penguin badge on Server-2D-Linux-S.svg
+    is a nested SVG, not a raster image), which otherwise silently
+    disappears from the rendered icon while the rest of the artwork (plain
+    vector paths) still draws fine.
+    """
+    def _replace(match):
+        attr, b64_data = match.group(1), match.group(2)
+        try:
+            nested_svg_bytes = base64.b64decode(b64_data)
+            png_bytes = _svg_bytes_to_png_bytes(nested_svg_bytes)
+        except Exception:
+            return match.group(0)  # leave this <image> untouched on failure
+        png_b64 = base64.b64encode(png_bytes).decode('ascii')
+        return '{}="data:image/png;base64,{}"'.format(attr, png_b64)
+
+    return _NESTED_SVG_IMAGE_RE.sub(_replace, svg_text)
+
+
+def rasterize_svg(path, target_px=160):
+    """Rasterize an SVG icon file to an RGBA numpy array via svglib+reportlab.
+
+    EVE-NG's newer "2D" icon set (and several default per-node 'icon' values,
+    e.g. Arista/Linux templates) are SVG, which matplotlib's imread cannot
+    read directly. Raises ImportError if svglib/reportlab aren't installed
+    (caller should catch this and fall back gracefully), or any other
+    exception on a malformed SVG.
+    """
+    with open(path, 'rb') as f:
+        raw = f.read()
+    text = _inline_nested_svg_data_uris(raw.decode('utf-8', errors='ignore'))
+    png_bytes = _svg_bytes_to_png_bytes(text.encode('utf-8'), target_px=target_px)
+    return mpimg.imread(io.BytesIO(png_bytes), format='png')
 
 # ── Lab discovery ────────────────────────────────────────────────────────────
 
@@ -167,7 +296,8 @@ def fetch_nodes(client, lab_path, display_names):
 
     Returns:
         all_nodes   — list of dicts: {name, node_id, vendor, device_type,
-                                       telnet_port, template, image, interfaces}
+                                       telnet_port, template, image, interfaces,
+                                       icon}
         id_to_name  — {str(node_id): node_name}
     """
     path = lab_path.lstrip('/')
@@ -187,6 +317,7 @@ def fetch_nodes(client, lab_path, display_names):
         name     = raw_node.get('name', '')
         template = raw_node.get('template', '')
         image    = raw_node.get('image', '')
+        icon     = raw_node.get('icon', '')
         url      = raw_node.get('url', '')
         port     = EVENGApiClient._extract_telnet_port(url)
 
@@ -227,6 +358,7 @@ def fetch_nodes(client, lab_path, display_names):
             'template':    template,
             'image':       image,
             'interfaces':  interfaces,
+            'icon':        icon,
         })
 
     all_nodes.sort(key=lambda n: n['name'])
@@ -518,15 +650,24 @@ _GENERIC_HOSTNAMES = frozenset({
 # ── Graph construction ────────────────────────────────────────────────────────
 
 def build_graph(all_nodes, api_links, lldp_results):
-    """Build a networkx Graph from both topology data sources.
+    """Build a networkx MultiGraph from both topology data sources.
+
+    A MultiGraph (not a plain Graph) is required because two nodes can be
+    connected by more than one physical link (e.g. a port-channel's member
+    links) — each becomes its own edge instead of collapsing into one.
 
     LLDP data (Source B) is added first as the more accurate source.
-    API links (Source A) fill in any edges not already present.
+    API links (Source A) fill in any node pair with no LLDP edge at all.
+
+    Every edge carries explicit src_name/src_if/dst_name/dst_if attributes
+    (in addition to the display 'label') so rendering can anchor each
+    interface's label to its own endpoint rather than guessing from the
+    node order networkx happens to store internally.
 
     lldp_results: {node_name: [(local_if, remote_hostname, remote_if), ...]}
     api_links:    [{src_name, src_if, dst_name, dst_if}, ...]
     """
-    G = nx.Graph()
+    G = nx.MultiGraph()
 
     for node in all_nodes:
         G.add_node(
@@ -534,10 +675,33 @@ def build_graph(all_nodes, api_links, lldp_results):
             vendor=node['vendor'],
             device_type=node['device_type'],
             telnet_port=node.get('telnet_port'),
+            icon=node.get('icon', ''),
             layer='unknown',
         )
 
-    # Source B — LLDP (primary)
+    def _has_reciprocal_report(remote_name, src_name):
+        """True if remote_name's own LLDP report also lists src_name.
+
+        Used instead of matching interface-name strings across the two
+        sides: the same physical port is routinely reported in different
+        textual forms depending on who's describing it (e.g. Arista's
+        'show lldp neighbors' lists the LOCAL port abbreviated, 'Et3', but
+        the REMOTE port in its full canonical form, 'Ethernet3' — so a
+        naive (node, interface)-keyed dedup silently fails to recognise
+        the two sides' reports of one physical link as the same link).
+        """
+        return any(neighbor == src_name for _, neighbor, _ in lldp_results.get(remote_name, []))
+
+    # Source B — LLDP (primary). Every physical link between two queried
+    # devices is normally reported twice, once from each end. Rather than
+    # matching those two reports by interface name (unreliable — see
+    # above), only the report from the lexicographically-smaller node name
+    # is trusted whenever the other side actually reported the reciprocal
+    # link too; if it didn't (an asymmetric/one-sided LLDP capture), the
+    # single report we do have is kept rather than dropped. This dedupes
+    # reciprocal reports of the *same* link while still preserving genuine
+    # *parallel* links (distinct local ports to the same neighbor never
+    # collide with this rule, since it only ever compares node names).
     for src_name, neighbors in lldp_results.items():
         for local_if, remote_name, remote_if in neighbors:
             if remote_name.lower() in _GENERIC_HOSTNAMES:
@@ -546,15 +710,19 @@ def build_graph(all_nodes, api_links, lldp_results):
                         remote_name, src_name)
                 )
                 continue
+            if remote_name < src_name and _has_reciprocal_report(remote_name, src_name):
+                continue
             if remote_name not in G:
                 G.add_node(remote_name, vendor='unknown', device_type='unknown',
-                           telnet_port=None, layer='unknown')
-            if not G.has_edge(src_name, remote_name):
-                G.add_edge(src_name, remote_name,
-                           label='{} ↔ {}'.format(local_if, remote_if),
-                           source='lldp')
+                           telnet_port=None, icon='', layer='unknown')
+            G.add_edge(src_name, remote_name,
+                       label='{} ↔ {}'.format(local_if, remote_if),
+                       source='lldp',
+                       src_name=src_name, src_if=local_if,
+                       dst_name=remote_name, dst_if=remote_if)
 
-    # Source A — EVE-NG API links (fill gaps only)
+    # Source A — EVE-NG API links (fill gaps only — skip any node pair that
+    # already has at least one LLDP edge, trusting LLDP fully for that pair).
     for link in api_links:
         src = link.get('src_name', '')
         dst = link.get('dst_name', '')
@@ -563,12 +731,14 @@ def build_graph(all_nodes, api_links, lldp_results):
         for node_name in (src, dst):
             if node_name not in G:
                 G.add_node(node_name, vendor='unknown', device_type='unknown',
-                           telnet_port=None, layer='unknown')
-        if not G.has_edge(src, dst):
-            src_if = link.get('src_if', '')
-            dst_if = link.get('dst_if', '')
-            label  = '{} ↔ {}'.format(src_if, dst_if) if (src_if or dst_if) else ''
-            G.add_edge(src, dst, label=label, source='api')
+                           telnet_port=None, icon='', layer='unknown')
+        if G.has_edge(src, dst):
+            continue
+        src_if = link.get('src_if', '')
+        dst_if = link.get('dst_if', '')
+        label  = '{} ↔ {}'.format(src_if, dst_if) if (src_if or dst_if) else ''
+        G.add_edge(src, dst, label=label, source='api',
+                   src_name=src, src_if=src_if, dst_name=dst, dst_if=dst_if)
 
     lldp_edges = sum(1 for _, _, d in G.edges(data=True) if d.get('source') == 'lldp')
     api_edges  = sum(1 for _, _, d in G.edges(data=True) if d.get('source') == 'api')
@@ -641,8 +811,29 @@ def compute_layout(G):
 
 # ── Diagram rendering ─────────────────────────────────────────────────────────
 
-def render_diagram(G, pos, lab_path, output_path, layers_used):
-    """Render the topology graph to a JPEG file at output_path."""
+def _perp_offset(p0, p1, offset):
+    """Shift both p0 and p1 by `offset` along the unit normal to the p0->p1
+    line, returning the two shifted points. offset=0 returns p0, p1
+    unchanged. Used to fan out parallel edges as separate straight lines
+    (rather than curves) that stay parallel to the true node-to-node line."""
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    length = (dx ** 2 + dy ** 2) ** 0.5
+    if length == 0 or offset == 0:
+        return p0, p1
+    nx_, ny_ = -dy / length, dx / length   # unit normal
+    return ((p0[0] + nx_ * offset, p0[1] + ny_ * offset),
+            (p1[0] + nx_ * offset, p1[1] + ny_ * offset))
+
+
+def render_diagram(G, pos, lab_path, output_path, layers_used, icons_dir=None):
+    """Render the topology graph to a JPEG file at output_path.
+
+    When icons_dir is given, each node is drawn with its resolved EVE-NG
+    device icon (see resolve_icon_path) on a colored layer halo. Any node
+    whose icon can't be resolved (including every node when icons_dir is
+    None/missing) falls back to the legacy plain colored-dot rendering.
+    """
     n_nodes = max(G.number_of_nodes(), 1)
     fig_w   = max(14, n_nodes * 1.8)
     fig, ax = plt.subplots(figsize=(fig_w, 8))
@@ -669,33 +860,126 @@ def render_diagram(G, pos, lab_path, output_path, layers_used):
                 fontsize=8, color=LAYER_COLOURS.get(layer, '#555555'),
                 style='italic', rotation=90)
 
-    # Edges
-    nx.draw_networkx_edges(G, pos, ax=ax,
-                           edge_color='#666666', width=1.8, alpha=0.65)
+    # Edges — plain straight lines. Parallel links between the same two
+    # nodes (e.g. a port-channel's member links) are fanned out as separate
+    # straight lines offset perpendicular to the true node-to-node line,
+    # rather than overlapping into one — a single link between a pair gets
+    # offset=0, i.e. exactly the direct line.
+    OFFSET_SPACING = 0.05
+    edges_data  = list(G.edges(keys=True, data=True))
+    pair_edges  = {}
+    for u, v, key, data in edges_data:
+        pair_edges.setdefault(frozenset((u, v)), []).append((u, v, key))
+    edge_offset = {}
+    for items in pair_edges.values():
+        n = len(items)
+        for i, (u, v, key) in enumerate(items):
+            edge_offset[(u, v, key)] = (i - (n - 1) / 2.0) * OFFSET_SPACING
 
-    # Edge labels (interface pairs) — LLDP edges only for readability
-    lldp_labels = {
-        (u, v): data['label']
-        for u, v, data in G.edges(data=True)
-        if data.get('source') == 'lldp' and data.get('label')
-    }
-    if lldp_labels:
-        nx.draw_networkx_edge_labels(
-            G, pos, ax=ax,
-            edge_labels=lldp_labels,
-            font_size=6, font_color='#333333',
-            bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.7))
+    label_bbox = dict(boxstyle='round,pad=0.12', fc='white', ec='none', alpha=0.75)
 
-    # Nodes
-    node_colours = [
-        LAYER_COLOURS.get(G.nodes[n].get('layer', 'unknown'), LAYER_COLOURS['unknown'])
-        for n in G.nodes
-    ]
-    nx.draw_networkx_nodes(G, pos, ax=ax,
-                           node_color=node_colours, node_size=2000,
-                           alpha=0.92, linewidths=1.5, edgecolors='white')
-    nx.draw_networkx_labels(G, pos, ax=ax,
-                            font_size=8, font_weight='bold', font_color='white')
+    for u, v, key, data in edges_data:
+        # Explicit src_name/dst_name (set by build_graph) rather than the
+        # raw u/v networkx happens to store — guarantees each interface
+        # label anchors to its own real endpoint regardless of internal
+        # edge-tuple ordering.
+        src_name = data.get('src_name', u)
+        dst_name = data.get('dst_name', v)
+        if src_name not in pos or dst_name not in pos:
+            continue
+        offset  = edge_offset.get((u, v, key), 0.0)
+        p0, p1  = _perp_offset(pos[src_name], pos[dst_name], offset)
+
+        ax.plot([p0[0], p1[0]], [p0[1], p1[1]],
+               color='#666666', linewidth=1.8, alpha=0.65, zorder=1)
+
+        # Interface labels — LLDP edges only for readability — each placed
+        # near its OWN endpoint along the same (possibly offset) straight
+        # line, so which interface belongs to which device is never
+        # ambiguous regardless of the edge's angle on screen.
+        if data.get('source') == 'lldp':
+            src_if = data.get('src_if', '')
+            dst_if = data.get('dst_if', '')
+            if src_if:
+                lx = p0[0] + (p1[0] - p0[0]) * 0.20
+                ly = p0[1] + (p1[1] - p0[1]) * 0.20
+                ax.text(lx, ly, src_if, fontsize=6, color='#333333',
+                       ha='center', va='center', zorder=4, bbox=label_bbox)
+            if dst_if:
+                lx = p0[0] + (p1[0] - p0[0]) * 0.80
+                ly = p0[1] + (p1[1] - p0[1]) * 0.80
+                ax.text(lx, ly, dst_if, fontsize=6, color='#333333',
+                       ha='center', va='center', zorder=4, bbox=label_bbox)
+
+    # Nodes — per-node icon (with colored layer halo) or fallback colored dot
+    icon_cache = {}   # local path -> imread array, avoids re-reading same file
+
+    def _load_icon(path):
+        if path not in icon_cache:
+            try:
+                if path.lower().endswith('.svg'):
+                    icon_cache[path] = rasterize_svg(path)
+                else:
+                    icon_cache[path] = mpimg.imread(path)
+            except ImportError:
+                logger.warning(
+                    "SVG icon '{}' needs svglib+reportlab to render — run "
+                    "`pip3 install svglib reportlab`.  Falling back to "
+                    "colored dot for affected node(s).".format(path))
+                icon_cache[path] = None
+            except Exception:
+                logger.warning(
+                    "Could not read icon file '{}' — falling back to "
+                    "colored dot for affected node(s)".format(path))
+                icon_cache[path] = None
+        return icon_cache[path]
+
+    # Target on-page icon size, in OffsetImage 'zoom' units — independent of
+    # each icon file's native pixel resolution (PNGs here are ~32-65px,
+    # rasterized SVGs are 160px; using a flat zoom for both would render them
+    # at wildly different sizes). Shrinks as node count grows, mirroring the
+    # fig_w sizing intent.
+    target_icon_px = 40 * max(0.5, min(1.0, 12.0 / n_nodes))
+    halo_radius    = 900   # matplotlib scatter s= units, ~ same footprint as old dot
+
+    dot_nodes = []   # nodes rendered with the legacy colored dot (no usable icon)
+    for n in G.nodes:
+        attrs  = G.nodes[n]
+        layer  = attrs.get('layer', 'unknown')
+        colour = LAYER_COLOURS.get(layer, LAYER_COLOURS['unknown'])
+        x, y   = pos[n]
+
+        icon_path = resolve_icon_path(attrs, icons_dir) if icons_dir else None
+        icon_img  = _load_icon(icon_path) if icon_path else None
+
+        if icon_img is not None:
+            # Colored halo behind the icon — keeps the layer color cue.
+            ax.scatter([x], [y], s=halo_radius, color=colour, alpha=0.35,
+                      zorder=2, linewidths=0)
+            icon_zoom = target_icon_px / max(icon_img.shape[0], icon_img.shape[1])
+            imagebox  = OffsetImage(icon_img, zoom=icon_zoom)
+            ab = AnnotationBbox(imagebox, (x, y), frameon=False, zorder=3, pad=0)
+            ax.add_artist(ab)
+            # Name label below the icon (nx.draw_networkx_labels would
+            # center it on the node position, colliding with the image).
+            ax.annotate(n, (x, y), xytext=(0, -18), textcoords='offset points',
+                       ha='center', va='top', fontsize=8, fontweight='bold',
+                       color='#222222')
+        else:
+            dot_nodes.append(n)
+
+    if dot_nodes:
+        dot_colours = [
+            LAYER_COLOURS.get(G.nodes[n].get('layer', 'unknown'), LAYER_COLOURS['unknown'])
+            for n in dot_nodes
+        ]
+        dot_pos = {n: pos[n] for n in dot_nodes}
+        nx.draw_networkx_nodes(G, dot_pos, nodelist=dot_nodes, ax=ax,
+                               node_color=dot_colours, node_size=2000,
+                               alpha=0.92, linewidths=1.5, edgecolors='white')
+        nx.draw_networkx_labels(G, dot_pos, ax=ax,
+                                labels={n: n for n in dot_nodes},
+                                font_size=8, font_weight='bold', font_color='white')
 
     # Legend
     legend_handles = [

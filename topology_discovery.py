@@ -29,6 +29,7 @@ from topology_core import (
 )
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ICONS_DIR  = os.path.join(SCRIPT_DIR, 'assets', 'eve_icons')
 
 
 def main():
@@ -120,7 +121,11 @@ def main():
     )
 
     print('Rendering diagram ...')
-    render_diagram(G, pos, lab_path, out_path, layers_used)
+    if not os.path.isdir(ICONS_DIR):
+        print('  ! No local icon cache found at {} — rendering with plain '
+              'colored markers.  Run `python3 fetch_icons.py` once against '
+              'your EVE-NG server to enable per-device icons.'.format(ICONS_DIR))
+    render_diagram(G, pos, lab_path, out_path, layers_used, icons_dir=ICONS_DIR)
 
     print('\n  + Saved: {}'.format(out_path))
     print('=' * 60 + '\n')

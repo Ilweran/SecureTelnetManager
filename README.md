@@ -15,6 +15,7 @@ Cisco IOS/IOS-XE, Cisco NX-OS, Juniper Junos, and Arista EOS are all supported b
 - [Installation](#installation)
 - [The three pipelines](#the-three-pipelines)
   - [1. Topology discovery](#1-topology-discovery)
+    - [Syncing EVE-NG icons](#syncing-eve-ng-icons)
   - [2. Configuration wizard](#2-configuration-wizard)
   - [3. Device deployment](#3-device-deployment)
 - [End-to-end walkthrough](#end-to-end-walkthrough)
@@ -83,7 +84,7 @@ Currently supported vendors: **Cisco IOS / IOS-XE / NX-OS**, **Juniper Junos**, 
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.7+
 - SSH access to a console/jump host that can reach each device's Telnet console port (typically the EVE-NG host itself, since EVE-NG exposes node consoles as local Telnet ports)
 - REST API access to the EVE-NG server (used to resolve live per-node Telnet ports and — for discovery — physical link topology)
 - Python packages (see `requirements.txt`):
@@ -93,9 +94,13 @@ Currently supported vendors: **Cisco IOS / IOS-XE / NX-OS**, **Juniper Junos**, 
   jinja2>=3.1.0
   pyyaml>=6.0
   requests>=2.31.0
-  networkx>=3.0
-  matplotlib>=3.7.0
+  networkx>=2.6,<3.0
+  matplotlib>=3.5.0,<3.6.0
+  svglib>=1.5.0
+  reportlab>=3.6.0,<4.0.0
   ```
+
+  The `networkx`/`matplotlib`/`reportlab` upper bounds keep this installable on Python 3.7 — `networkx>=3.0`, `matplotlib>=3.6`, and `reportlab>=4.0` all require Python 3.8+. On Python 3.8+ these caps can be relaxed. `svglib`/`reportlab` rasterize EVE-NG's SVG-format device icons (many EVE-NG servers assign SVG as the default per-node icon) for the topology diagram.
 
 ## Installation
 
@@ -122,7 +127,7 @@ The merged graph is then:
 
 - **Layer-classified** (`classify_layers`) — nodes are labeled `core`/`distribution`/`access` by hostname pattern first (e.g. `sp1`, `spine`, `core`, `ds1`, `dist`, `agg`, `leaf`, `access`, `sw1`), falling back to a node-degree heuristic when no names match, so the diagram still produces a sensible hierarchy for arbitrarily-named labs.
 - **Laid out** (`compute_layout`) into horizontal rows — Core/Spine at the top, Access/Leaf at the bottom — and evenly spaced within each row.
-- **Rendered** (`render_diagram`) to a timestamped JPEG (`topology_<lab-name>_<timestamp>.jpg`) using `networkx` + `matplotlib`, colored by layer.
+- **Rendered** (`render_diagram`) to a timestamped JPEG (`topology_<lab-name>_<timestamp>.jpg`) using `networkx` + `matplotlib`, with each device drawn as its EVE-NG device icon (vendor + type specific) on a colored layer halo. The graph is a `MultiGraph` so parallel links between the same two devices (e.g. a port-channel's member links) each render as their own straight line, offset slightly apart rather than collapsing into one; each link's two interface labels are anchored to their own endpoint (not centered on the line), so which interface belongs to which device stays unambiguous even on steep diagonal links.
 
 **Run it:**
 
@@ -137,6 +142,20 @@ You'll be prompted for:
 4. Device CLI credentials (optional — blank is valid for freshly-booted devices)
 
 Output: a JPEG diagram in the project root plus a full run log to stdout (link sources, LLDP results per device, detected layers).
+
+**Device icons:** the diagram uses EVE-NG's own per-device icons (PNG or SVG — many EVE-NG servers default newer templates to their SVG "2D" icon set, e.g. Arista/Linux nodes) — matched first by EVE-NG's own `icon` field for that node, then by vendor/device-type (see `ICON_FALLBACK_MAP` in `topology_core.py`) — whenever a local icon cache exists at `assets/eve_icons/`. SVG icons are rasterized on the fly via `svglib`/`reportlab` (`rasterize_svg` in `topology_core.py`) and cached per render — including icons that embed a *nested* SVG image (e.g. the Tux badge on `Server-2D-Linux-S.svg`), which `svglib` can't rasterize directly; `_inline_nested_svg_data_uris` pre-converts each such embed to a plain PNG data URI first so it renders correctly instead of silently vanishing. Run `python3 fetch_icons.py` once per EVE-NG server to populate the cache (see [Syncing EVE-NG icons](#syncing-eve-ng-icons) below). If the cache is missing, a specific node's icon can't be resolved, or its file can't be read (unsupported format, missing `svglib`/`reportlab` for an SVG), that node falls back cleanly to the original colored-dot rendering — topology discovery works fine even before icons are synced.
+
+#### Syncing EVE-NG icons
+
+**Script:** `fetch_icons.py` (entry point) → `icon_fetch_core.py` (logic)
+
+Mirrors EVE-NG's built-in device icon set into `assets/eve_icons/` locally, over SFTP (via the `paramiko` dependency already required by this project — no new package). It confirms the remote icons directory by listing the host rather than assuming a path (tries `/opt/unetlab/html/images/icons`, then `/opt/ovf/html/images/icons`, then prompts for a manual path if neither exists).
+
+```bash
+python3 fetch_icons.py
+```
+
+You'll be prompted once for SSH credentials to the EVE-NG server — the same prompts as topology discovery's step 1 (`ConnectionParameters.get_ssh_parameters()`). Re-run it any time the EVE-NG server's icon set changes, or after a fresh clone of this repo — `assets/eve_icons/` is gitignored, since it mirrors third-party EVE-NG UI assets rather than project source.
 
 ### 2. Configuration wizard
 
@@ -249,7 +268,9 @@ Because the wizard's output is plain YAML + Jinja2, you can also hand-edit `lab_
 | File | Role |
 |---|---|
 | `topology_discovery.py` | Entry point — topology discovery pipeline |
-| `topology_core.py` | Definitions — lab/node/link fetch, LLDP parsing, layer classification, diagram rendering |
+| `topology_core.py` | Definitions — lab/node/link fetch, LLDP parsing, layer classification, icon resolution, diagram rendering |
+| `fetch_icons.py` | Entry point — mirrors EVE-NG's device icon set locally |
+| `icon_fetch_core.py` | Definitions — remote icons directory discovery, recursive SFTP download |
 | `lab_wizard.py` | Entry point — configuration wizard |
 | `wizard_core.py` | Definitions — `LabWizard` class, vendor inference, YAML/Jinja2 generation, all interactive menus |
 | `configure_devices.py` | Entry point *and* definitions — device deployment pipeline (self-contained by design) |
@@ -262,6 +283,7 @@ Because the wizard's output is plain YAML + Jinja2, you can also hand-edit `lab_
 | `config_templates/` | Reference/legacy template and host-data examples (`template_R.j2`, `hosts.csv`) |
 | `tests.py` | Unit test suite |
 | `logs/` | Per-run deployment logs (gitignored) |
+| `assets/eve_icons/` | Local mirror of EVE-NG's device icon PNGs (gitignored; populate via `fetch_icons.py`) |
 
 ## Security model
 
@@ -278,7 +300,7 @@ python3 tests.py
 python3 -m unittest tests -v
 ```
 
-The suite covers Telnet-port URL parsing, all three vendor LLDP parsers and their dispatch, API-topology graph building, layer classification (including the degree-heuristic fallback), layout computation, device-limit filtering, and multi-vendor VLAN/VLAN-group template rendering.
+The suite covers Telnet-port URL parsing, all three vendor LLDP parsers and their dispatch, API-topology graph building, layer classification (including the degree-heuristic fallback), layout computation, device-limit filtering, multi-vendor VLAN/VLAN-group template rendering, and icon-resolution priority logic (EVE-NG-provided icon vs. vendor/device-type fallback vs. graceful no-icon degradation).
 
 ## Extending vendor support
 

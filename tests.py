@@ -25,6 +25,9 @@ from topology_core import (
     build_api_topology,
     classify_layers,
     compute_layout,
+    resolve_icon_path,
+    ICON_FALLBACK_MAP,
+    GENERIC_ICON_FILENAME,
     _GENERIC_HOSTNAMES,
     LAYER_Y,
 )
@@ -384,6 +387,58 @@ class TestComputeLayout(unittest.TestCase):
         pos = compute_layout(G)
         self.assertNotEqual(pos['SPINE1'][0], pos['SPINE2'][0])
         self.assertNotEqual(pos['LEAF1'][0],  pos['LEAF2'][0])
+
+
+# ── Icon resolution ────────────────────────────────────────────────────────────
+
+class TestResolveIconPath(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def _touch(self, filename):
+        path = os.path.join(self.tmpdir, filename)
+        with open(path, 'w') as f:
+            f.write('')
+        return path
+
+    def test_no_icons_dir_returns_none(self):
+        result = resolve_icon_path(
+            {'icon': 'Router.png', 'vendor': 'cisco_ios', 'device_type': 'router'},
+            os.path.join(self.tmpdir, 'does-not-exist'))
+        self.assertIsNone(result)
+
+    def test_prefers_eve_icon_field(self):
+        self._touch('Router.png')
+        result = resolve_icon_path(
+            {'icon': 'Router.png', 'vendor': 'cisco_ios', 'device_type': 'router'},
+            self.tmpdir)
+        self.assertEqual(result, os.path.join(self.tmpdir, 'Router.png'))
+
+    def test_falls_back_to_vendor_device_type_map(self):
+        fallback_name = ICON_FALLBACK_MAP[('arista_eos', 'switch')]
+        self._touch(fallback_name)
+        result = resolve_icon_path(
+            {'icon': 'Nonexistent.png', 'vendor': 'arista_eos', 'device_type': 'switch'},
+            self.tmpdir)
+        self.assertEqual(result, os.path.join(self.tmpdir, fallback_name))
+
+    def test_falls_back_to_generic_when_nothing_else_matches(self):
+        self._touch(GENERIC_ICON_FILENAME)
+        result = resolve_icon_path(
+            {'icon': '', 'vendor': 'unknown', 'device_type': 'unknown'},
+            self.tmpdir)
+        self.assertEqual(result, os.path.join(self.tmpdir, GENERIC_ICON_FILENAME))
+
+    def test_returns_none_when_no_icon_resolves_at_all(self):
+        result = resolve_icon_path(
+            {'icon': '', 'vendor': 'unknown', 'device_type': 'unknown'},
+            self.tmpdir)
+        self.assertIsNone(result)
+
+    def test_blank_icon_field_does_not_raise(self):
+        result = resolve_icon_path({'vendor': 'unknown', 'device_type': 'unknown'},
+                                    self.tmpdir)
+        self.assertIsNone(result)
 
 
 # ── Generic hostname filter ───────────────────────────────────────────────────
