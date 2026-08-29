@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Project instructions for Claude Code.
+Project instructions for Claude Code, for the **Elemmire** project (formerly "SecureTelnetManager").
 
 ## Package installation
 

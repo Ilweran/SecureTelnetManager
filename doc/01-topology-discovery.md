@@ -1,8 +1,8 @@
-# Guide: Topology Discovery Pipeline
+# Elemmire — Topology Discovery Pipeline
 
 **Scripts covered:** `topology_discovery.py` (entry point), `topology_core.py` (definitions), and the icon-sync sub-pipeline `fetch_icons.py` / `icon_fetch_core.py`.
 
-This guide explains *how* the topology-discovery pipeline is built, not just what it does: the coding principles behind its structure, the algorithms underneath each stage, and the specific Python constructs used to implement them. It assumes you've read the project [README](../README.md) for the high-level picture.
+This guide explains *how* the topology-discovery pipeline is built, not just what it does: the coding principles behind its structure, the algorithms underneath each stage, and the specific Python constructs used to implement them. It assumes you've read [Elemmire's README](../README.md) for the high-level picture.
 
 ---
 

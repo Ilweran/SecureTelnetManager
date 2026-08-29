@@ -1,4 +1,4 @@
-# Guide: Configuration Wizard Pipeline
+# Elemmire — Configuration Wizard Pipeline
 
 **Scripts covered:** `lab_wizard.py` (entry point), `wizard_core.py` (definitions — the `LabWizard` class and its supporting constants/functions).
 

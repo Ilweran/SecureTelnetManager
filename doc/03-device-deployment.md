@@ -1,4 +1,4 @@
-# Guide: Device Deployment Pipeline
+# Elemmire — Device Deployment Pipeline
 
 **Scripts covered:** `configure_devices.py` (entry point *and* definitions — see §1 on why), `network_devices.py` (`GenericNetworkDevice`, its vendor subclasses, and `DeviceFactory`), `SecureTelnetManager.py` (the SSH→Telnet tunnel). Also touches `eve_ng_api.py` (live port resolution) and `connection_params.py` (credential collection) — both are explained in full in [Guide 1](01-topology-discovery.md) §§2b/&nbsp;— this guide covers only how *this* pipeline uses them.
 
