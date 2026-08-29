@@ -1,4 +1,6 @@
-# SecureTelnetManager
+# Elemmire
+
+*(from Quenya* Elemmírë*, "star-jewel")*
 
 Automated, **multi-vendor** network lab tooling for [EVE-NG](https://www.eve-ng.net/). It discovers the live topology of an EVE-NG lab, walks you through building a configuration for every device via an interactive wizard, and pushes that configuration to real device consoles over a secure SSH-tunneled Telnet session — no direct Telnet exposure required.
 
@@ -106,7 +108,7 @@ Currently supported vendors: **Cisco IOS / IOS-XE / NX-OS**, **Juniper Junos**, 
 
 ```bash
 git clone <repo-url>
-cd SecureTelnetManager
+cd Elemmire
 pip3 install -r requirements.txt
 ```
 
