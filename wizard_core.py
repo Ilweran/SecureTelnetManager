@@ -5,6 +5,7 @@ wizard_core.py — LabWizard class and all supporting helpers.
 Imported by lab_wizard.py (main entry point).
 """
 
+import ipaddress
 import os
 import re
 import sys
@@ -102,6 +103,7 @@ DEVICE_MENU = [
     ('4', 'Add device-specific VLANs'),
     ('5', 'Configure port-channels  (LACP / vPC member / uplink)'),
     ('6', 'Configure vPC device parameters  [NX-OS only]'),
+    ('m', 'Configure management IP + SSH hardening'),
     ('7', 'Review current configuration'),
     ('8', 'Done — move to next device'),
     ('9', 'Skip this device (no config generated)'),
@@ -201,6 +203,29 @@ interface Loopback0
  ip router isis
 {% endif %}
  no shutdown
+!
+{% endif %}
+{% if device.management.ip %}
+interface {{ device.management.interface }}
+ ip address {{ device.management.ip }} {{ device.management.mask }}
+ no shutdown
+!
+{% endif %}
+{% if device.management.ssh_enabled %}
+{% if not shared.ip_domain_name %}
+{# crypto key generate rsa requires a domain-name to already be set —
+   fall back to a placeholder if the operator didn't set one in the
+   shared wizard, so key generation (and therefore SSH itself) doesn't
+   silently fail. #}
+ip domain-name ssh-mgmt.local
+{% endif %}
+crypto key generate rsa modulus 2048 label {{ device.management.ssh_key_label }}
+ip ssh version 2
+line vty 0 4
+ transport input {{ device.management.vty_transport }}
+{% if device.management.aaa_local_login %}
+ login local
+{% endif %}
 !
 {% endif %}
 {% for pc in device.port_channels %}
@@ -344,6 +369,22 @@ interface Loopback0
  no shutdown
 !
 {% endif %}
+{% if device.management.ip %}
+interface {{ device.management.interface }}
+  ip address {{ device.management.ip }} {{ device.management.mask }}
+  no shutdown
+!
+{% endif %}
+{% if device.management.ssh_enabled %}
+{# NX-OS auto-generates a default RSA key the moment 'feature ssh' is
+   enabled if none exists yet, but an explicit, named key is generated
+   here anyway for determinism/consistency with the other Cisco block. #}
+feature ssh
+crypto key generate rsa modulus 2048 label {{ device.management.ssh_key_label }}
+line vty
+  transport input {{ device.management.vty_transport }}
+!
+{% endif %}
 {% set vpc_dom = namespace(found=none) %}
 {% for d in shared.vpc_domains %}{% if device.name in d.devices %}{% set vpc_dom.found = d %}{% endif %}{% endfor %}
 {% if vpc_dom.found %}
@@ -484,6 +525,17 @@ interface Loopback0
    ip address {{ device.loopback0.ip }}/32
 !
 {% endif %}
+{% if device.management.ip %}
+interface {{ device.management.interface }}
+   ip address {{ device.management.ip }} {{ device.management.mask }}
+   no shutdown
+!
+{% endif %}
+{% if device.management.ssh_enabled %}
+management ssh
+   no shutdown
+!
+{% endif %}
 {% for pc in device.port_channels %}
 interface port-channel{{ pc.id }}
 {% if pc.description %}
@@ -571,6 +623,12 @@ set interfaces {{ iface }} disable
 {% endif %}
 {% if device.loopback0.ip %}
 set interfaces lo0 unit 0 family inet address {{ device.loopback0.ip }}/32
+{% endif %}
+{% if device.management.ip %}
+set interfaces {{ device.management.interface }} unit 0 family inet address {{ device.management.ip }}/{{ device.management.prefixlen }}
+{% endif %}
+{% if device.management.ssh_enabled %}
+set system services ssh
 {% endif %}
 {% if device.port_channels %}
 set chassis aggregated-devices ethernet device-count {{ device.port_channels | length }}
@@ -1317,6 +1375,16 @@ class LabWizard:
                 'keepalive_destination': '',
                 'peer_link_interfaces':  [],
             },
+            'management': {
+                'ip':              '',
+                'mask':            '255.255.255.255',
+                'prefixlen':       32,
+                'interface':       '',
+                'ssh_enabled':     True,
+                'ssh_key_label':   'ZTP-BOOTSTRAP',
+                'vty_transport':   'ssh',
+                'aaa_local_login': True,
+            },
         }
         is_nxos = node['vendor'] == 'cisco_nxos'
         while True:
@@ -1444,6 +1512,31 @@ class LabWizard:
                         print("    ! {} already added — skipping.".format(iface))
                         continue
                     cfg['vpc']['peer_link_interfaces'].append(iface)
+
+            elif choice == 'm':
+                cfg['management']['interface'] = ask(
+                    "Management interface (e.g. GigabitEthernet0/0, "
+                    "ge-0/0/0, Management1)",
+                    default=cfg['management'].get('interface', ''))
+                ip = ask_ip("Management IP",
+                            default=cfg['management'].get('ip', ''), required=False)
+                if ip:
+                    mask = ask("Subnet mask",
+                               default=cfg['management'].get('mask', '255.255.255.255'))
+                    cfg['management']['ip'] = ip
+                    cfg['management']['mask'] = mask
+                    # Junos's 'family inet address' directive requires
+                    # CIDR prefix-length notation only (no dotted-mask
+                    # form exists in that syntax) — computed once here so
+                    # JUNIPER_JUNOS_BLOCK doesn't need a Jinja2 filter.
+                    try:
+                        prefixlen = ipaddress.IPv4Network(
+                            '0.0.0.0/{}'.format(mask), strict=False).prefixlen
+                    except ValueError:
+                        prefixlen = 32
+                    cfg['management']['prefixlen'] = prefixlen
+                ssh_raw = input("  Enable SSH hardening on this device? [Y/n]: ").strip().lower()
+                cfg['management']['ssh_enabled'] = ssh_raw not in ('n', 'no')
 
             elif choice == '7':
                 print("\n  Current device configuration:\n")

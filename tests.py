@@ -34,6 +34,12 @@ from topology_core import (
 from configure_devices import apply_limit, render_template
 from wizard_core import LabWizard, VENDOR_BLOCKS
 
+import bootstrap_core
+import cutover_core
+import dhcp_ztp_core
+import vendor_drivers_core
+from network_devices import CiscoIOSDevice, DeviceFactory, GenericNetworkDevice
+
 
 # ── EVENGApiClient ────────────────────────────────────────────────────────────
 
@@ -611,6 +617,10 @@ class TestVlanGroups(unittest.TestCase):
             'port_channels': [],
             'vpc':         {'role_priority': 10, 'keepalive_source': '',
                             'keepalive_destination': '', 'peer_link_interfaces': []},
+            'management':  {'ip': '', 'mask': '255.255.255.255', 'prefixlen': 32,
+                            'interface': '', 'ssh_enabled': False,
+                            'ssh_key_label': '', 'vty_transport': 'ssh',
+                            'aaa_local_login': True},
         }
         shared = {
             'ip_domain_name':   '',
@@ -723,6 +733,395 @@ class TestVlanGroups(unittest.TestCase):
         vlan_lines = self._vlan_lines(lines)
         self.assertIn('vlan 10', vlan_lines)
         self.assertNotIn('vlan 20', vlan_lines)
+
+
+# ── vendor_drivers_core: registry ───────────────────────────────────────────
+
+class _FakeTestDevice(GenericNetworkDevice):
+    """Minimal concrete GenericNetworkDevice subclass, used only to prove
+    register_driver() extends DeviceFactory.SUPPORTED_VENDORS without
+    depending on any of the three real vendor classes."""
+    VENDOR_NAME = "FakeTestVendor"
+
+    def authenticate(self, creds):
+        pass
+
+    def enter_config_mode(self):
+        pass
+
+    def exit_config_mode(self):
+        pass
+
+    def detect_version_info(self):
+        pass
+
+
+class TestVendorDriverRegistry(unittest.TestCase):
+    def test_all_drivers_includes_the_three_registered(self):
+        keys = {d.vendor_key for d in vendor_drivers_core.all_drivers()}
+        self.assertTrue({'cisco_ios', 'juniper_junos', 'arista_eos'}.issubset(keys))
+
+    def test_get_driver_known_and_unknown(self):
+        self.assertIs(vendor_drivers_core.get_driver('cisco_ios'), vendor_drivers_core.CISCO_DRIVER)
+        self.assertIsNone(vendor_drivers_core.get_driver('nonexistent_vendor'))
+
+    def test_get_driver_for_device_maps_instance_to_driver(self):
+        device = CiscoIOSDevice(telnet_conn=None, device_info={})
+        driver = vendor_drivers_core.get_driver_for_device(device)
+        self.assertIs(driver, vendor_drivers_core.CISCO_DRIVER)
+
+    def test_match_by_mac_known_oui_various_formats(self):
+        for mac in ('00:00:0C:AA:BB:CC', '00-00-0C-AA-BB-CC',
+                    '0000.0CAA.BBCC', '00000CAABBCC'):
+            drivers = vendor_drivers_core.match_by_mac(mac)
+            self.assertIn(vendor_drivers_core.CISCO_DRIVER, drivers,
+                           "MAC format {!r} did not match".format(mac))
+
+    def test_match_by_mac_unknown_oui_returns_empty(self):
+        self.assertEqual(vendor_drivers_core.match_by_mac('FF:FF:FF:00:00:00'), [])
+
+    def test_register_driver_extends_device_factory_supported_vendors(self):
+        test_driver = vendor_drivers_core.VendorDriver(
+            vendor_key='test_fake_vendor', device_class=_FakeTestDevice,
+            first_touch_protocol='ssh',
+        )
+        self.assertNotIn(_FakeTestDevice, DeviceFactory.SUPPORTED_VENDORS)
+        try:
+            vendor_drivers_core.register_driver(test_driver)
+            self.assertIn(_FakeTestDevice, DeviceFactory.SUPPORTED_VENDORS)
+            self.assertIs(vendor_drivers_core.get_driver('test_fake_vendor'), test_driver)
+        finally:
+            del vendor_drivers_core.VENDOR_DRIVERS['test_fake_vendor']
+            if _FakeTestDevice in DeviceFactory.SUPPORTED_VENDORS:
+                DeviceFactory.SUPPORTED_VENDORS.remove(_FakeTestDevice)
+
+
+# ── vendor_drivers_core: bootstrap artifact generation ──────────────────────
+
+class TestGenerateBootstrapArtifacts(unittest.TestCase):
+    def test_cisco_artifact_contains_expected_commands(self):
+        artifact = vendor_drivers_core.CISCO_DRIVER.generate_bootstrap_artifact(
+            '10.99.0.1', 'S3cr3t', '/tftp', '/http')
+        self.assertIn('crypto key generate rsa', artifact.content)
+        self.assertIn('ip ssh version 2', artifact.content)
+        self.assertIn('ip helper-address 10.99.0.1', artifact.content)
+        self.assertIn('secret S3cr3t', artifact.content)
+        # Delivered via TFTP as a plain IOS config (Cisco Auto-Install),
+        # confirmed against real hardware — not an HTTP-fetched POAP
+        # script, which real IOS-XE/CSR1000v never actually requests.
+        self.assertEqual(artifact.filename, 'router-confg')
+        self.assertEqual(artifact.transport, 'tftp')
+        # Per-interface commands, not a range — a range command rejects
+        # its whole self (cascading to reject the next line too) if the
+        # range's upper bound doesn't exist on the real device, confirmed
+        # against real hardware; individual 'interface X' lines fail
+        # independently instead.
+        self.assertNotIn('interface range', artifact.content)
+        self.assertIn('interface GigabitEthernet1\n', artifact.content)
+        self.assertIn('interface GigabitEthernet0/0\n', artifact.content)
+
+    def test_juniper_artifact_contains_expected_config(self):
+        artifact = vendor_drivers_core.JUNIPER_DRIVER.generate_bootstrap_artifact(
+            '10.99.0.1', 'S3cr3t', '/tftp', '/http')
+        self.assertIn('services', artifact.content)
+        self.assertIn('ssh;', artifact.content)
+        self.assertIn('server 10.99.0.1', artifact.content)
+        self.assertEqual(artifact.transport, 'tftp')
+
+    def test_arista_artifact_contains_expected_commands(self):
+        artifact = vendor_drivers_core.ARISTA_DRIVER.generate_bootstrap_artifact(
+            '10.99.0.1', 'S3cr3t', '/tftp', '/http')
+        self.assertIn('management ssh', artifact.content)
+        self.assertIn('ip helper-address 10.99.0.1', artifact.content)
+        self.assertEqual(artifact.transport, 'http')
+
+
+# ── vendor_drivers_core: cutover command dispatch ───────────────────────────
+
+class TestVendorDriverCutoverCommands(unittest.TestCase):
+    def test_cisco_is_not_commit_confirmed_style(self):
+        self.assertIsNone(vendor_drivers_core.CISCO_DRIVER.commit_command(5))
+        self.assertIn('reload in 5', vendor_drivers_core.CISCO_DRIVER.pre_apply_commands(5))
+        self.assertIn('reload cancel', vendor_drivers_core.CISCO_DRIVER.confirm_commands())
+
+    def test_juniper_is_commit_confirmed_style(self):
+        self.assertEqual(vendor_drivers_core.JUNIPER_DRIVER.commit_command(5), 'commit confirmed 5')
+        self.assertEqual(vendor_drivers_core.JUNIPER_DRIVER.pre_apply_commands(5), [])
+        self.assertEqual(vendor_drivers_core.JUNIPER_DRIVER.config_session_entry_commands(), ['configure'])
+        self.assertEqual(vendor_drivers_core.JUNIPER_DRIVER.confirm_commands(), ['commit'])
+
+    def test_arista_confirm_reenters_the_same_named_session(self):
+        self.assertEqual(vendor_drivers_core.ARISTA_DRIVER.commit_command(5), 'commit timer 5')
+        entry = vendor_drivers_core.ARISTA_DRIVER.config_session_entry_commands()
+        self.assertEqual(len(entry), 1)
+        self.assertTrue(entry[0].startswith('configure session '))
+        confirm = vendor_drivers_core.ARISTA_DRIVER.confirm_commands()
+        self.assertEqual(confirm[0], entry[0])
+        self.assertEqual(confirm[1], 'commit')
+
+    def test_uplink_relay_removal_shapes_differ_by_vendor(self):
+        cisco_cmds = vendor_drivers_core.CISCO_DRIVER.build_uplink_relay_removal_commands(
+            'GigabitEthernet0/1', '10.99.0.1')
+        self.assertEqual(cisco_cmds[0], 'interface GigabitEthernet0/1')
+
+        juniper_cmds = vendor_drivers_core.JUNIPER_DRIVER.build_uplink_relay_removal_commands(
+            'ge-0/0/0', '10.99.0.1')
+        self.assertTrue(all(not c.startswith('interface ') for c in juniper_cmds))
+
+
+# ── dhcp_ztp_core: dnsmasq config rendering ─────────────────────────────────
+
+class TestRenderDnsmasqConfig(unittest.TestCase):
+    def _pool(self, hop_index=0, gateway='10.99.0.1'):
+        return dhcp_ztp_core.HopPool(
+            hop_index=hop_index, subnet='10.99.0.0/24',
+            range_start='10.99.0.10', range_end='10.99.0.200',
+            netmask='255.255.255.0', gateway=gateway,
+        )
+
+    def test_single_pool_single_vendor(self):
+        artifact = vendor_drivers_core.BootstrapArtifact(
+            filename='poap.py', content='x', transport='http')
+        config = dhcp_ztp_core.render_dnsmasq_config(
+            [self._pool()], {'cisco_ios': artifact}, '10.99.0.1', '/opt/tftp')
+        self.assertIn(
+            'dhcp-range=set:hop0,10.99.0.10,10.99.0.200,255.255.255.0,12h', config)
+        self.assertIn('dhcp-option=tag:hop0,3,10.99.0.1', config)
+        self.assertIn('dhcp-mac=set:cisco_ios,00:00:0C:*', config)
+        self.assertIn('dhcp-option=tag:cisco_ios,67,http://10.99.0.1:8080/poap.py', config)
+        self.assertIn('tftp-root=/opt/tftp', config)
+
+    def test_two_vendors_coexist_within_one_pool(self):
+        artifacts = {
+            'cisco_ios': vendor_drivers_core.BootstrapArtifact('poap.py', 'x', 'http'),
+            'juniper_junos': vendor_drivers_core.BootstrapArtifact('ztp.conf', 'y', 'tftp'),
+        }
+        config = dhcp_ztp_core.render_dnsmasq_config(
+            [self._pool()], artifacts, '10.99.0.1', '/opt/tftp')
+        self.assertIn('dhcp-option=tag:cisco_ios,67,http://10.99.0.1:8080/poap.py', config)
+        self.assertIn('dhcp-option=tag:juniper_junos,67,ztp.conf', config)
+        self.assertIn('dhcp-mac=set:cisco_ios,00:00:0C:*', config)
+        self.assertIn('dhcp-mac=set:juniper_junos,00:05:85:*', config)
+
+    def test_multiple_hop_pools_each_get_their_own_range(self):
+        pool0 = self._pool(hop_index=0, gateway='10.99.0.1')
+        pool1 = dhcp_ztp_core.HopPool(
+            hop_index=1, subnet='10.99.1.0/24',
+            range_start='10.99.1.2', range_end='10.99.1.253',
+            netmask='255.255.255.0', gateway='10.99.0.5',
+        )
+        config = dhcp_ztp_core.render_dnsmasq_config([pool0, pool1], {}, '10.99.0.1', '/opt/tftp')
+        self.assertIn('dhcp-range=set:hop0,10.99.0.10,10.99.0.200,255.255.255.0,12h', config)
+        self.assertIn('dhcp-range=set:hop1,10.99.1.2,10.99.1.253,255.255.255.0,12h', config)
+        self.assertIn('dhcp-option=tag:hop1,3,10.99.0.5', config)
+
+
+# ── dhcp_ztp_core: lease parsing/diffing/scoping ─────────────────────────────
+
+class TestParseLeasesText(unittest.TestCase):
+    def test_parses_valid_lines(self):
+        text = "1234567890 00:00:0c:aa:bb:cc 10.99.0.10 devicename01 *\n"
+        leases = dhcp_ztp_core.parse_leases_text(text)
+        self.assertEqual(len(leases), 1)
+        self.assertEqual(leases[0].mac, '00:00:0c:aa:bb:cc')
+        self.assertEqual(leases[0].ip, '10.99.0.10')
+        self.assertEqual(leases[0].expiry, 1234567890)
+
+    def test_empty_text_returns_empty_list(self):
+        self.assertEqual(dhcp_ztp_core.parse_leases_text(''), [])
+
+    def test_malformed_epoch_line_skipped(self):
+        text = "not-an-epoch aa:bb:cc:dd:ee:ff 10.0.0.1 host *\n"
+        self.assertEqual(dhcp_ztp_core.parse_leases_text(text), [])
+
+    def test_short_line_skipped(self):
+        self.assertEqual(dhcp_ztp_core.parse_leases_text("123 aa:bb:cc\n"), [])
+
+
+class TestFindNewLeases(unittest.TestCase):
+    def test_set_difference_by_mac(self):
+        l1 = dhcp_ztp_core.Lease(mac='aa', ip='1.1.1.1', hostname='h1', expiry=1)
+        l2 = dhcp_ztp_core.Lease(mac='bb', ip='2.2.2.2', hostname='h2', expiry=2)
+        self.assertEqual(dhcp_ztp_core.find_new_leases([l1], [l1, l2]), [l2])
+
+    def test_no_new_leases(self):
+        l1 = dhcp_ztp_core.Lease(mac='aa', ip='1.1.1.1', hostname='h1', expiry=1)
+        self.assertEqual(dhcp_ztp_core.find_new_leases([l1], [l1]), [])
+
+
+class TestLeaseInPool(unittest.TestCase):
+    def setUp(self):
+        self.pool = dhcp_ztp_core.HopPool(
+            hop_index=0, subnet='10.99.0.0/24',
+            range_start='10.99.0.10', range_end='10.99.0.200',
+            netmask='255.255.255.0', gateway='10.99.0.1',
+        )
+
+    def test_lease_within_range(self):
+        lease = dhcp_ztp_core.Lease(mac='aa', ip='10.99.0.50', hostname='h', expiry=1)
+        self.assertTrue(dhcp_ztp_core.lease_in_pool(lease, self.pool))
+
+    def test_lease_outside_range(self):
+        lease = dhcp_ztp_core.Lease(mac='aa', ip='10.99.1.50', hostname='h', expiry=1)
+        self.assertFalse(dhcp_ztp_core.lease_in_pool(lease, self.pool))
+
+    def test_lease_at_range_boundary(self):
+        lease = dhcp_ztp_core.Lease(mac='aa', ip='10.99.0.200', hostname='h', expiry=1)
+        self.assertTrue(dhcp_ztp_core.lease_in_pool(lease, self.pool))
+
+
+# ── bootstrap_core: node naming ──────────────────────────────────────────────
+
+class TestDeriveNodeName(unittest.TestCase):
+    def test_uses_hostname_when_present(self):
+        self.assertEqual(
+            bootstrap_core._derive_node_name('SW-A', 0, 'aa:bb:cc:dd:ee:ff'), 'SW-A')
+
+    def test_falls_back_to_hop_and_mac_suffix_when_hostname_blank(self):
+        name = bootstrap_core._derive_node_name('', 2, 'aa:bb:cc:dd:ee:ff')
+        self.assertEqual(name, 'hop2-DDEEFF')
+
+
+# ── bootstrap_core: LLDP-based uplink/downstream classification ─────────────
+
+class TestClassifyUplink(unittest.TestCase):
+    def test_hop0_device_has_no_uplink(self):
+        neighbors = [('Gi0/1', 'SW-B', 'Gi0/0'), ('Gi0/2', 'SW-C', 'Gi0/0')]
+        uplink, downstream = bootstrap_core.classify_uplink(neighbors, None)
+        self.assertIsNone(uplink)
+        self.assertEqual(downstream, ['Gi0/1', 'Gi0/2'])
+
+    def test_uplink_matches_parent_name(self):
+        neighbors = [('Gi0/0', 'SW-A', 'Gi0/1'), ('Gi0/1', 'SW-C', 'Gi0/0')]
+        uplink, downstream = bootstrap_core.classify_uplink(neighbors, 'SW-A')
+        self.assertEqual(uplink, 'Gi0/0')
+        self.assertEqual(downstream, ['Gi0/1'])
+
+    def test_leaf_device_has_no_downstream(self):
+        neighbors = [('Gi0/0', 'SW-A', 'Gi0/1')]
+        uplink, downstream = bootstrap_core.classify_uplink(neighbors, 'SW-A')
+        self.assertEqual(uplink, 'Gi0/0')
+        self.assertEqual(downstream, [])
+
+    def test_duplicate_local_interfaces_deduped(self):
+        neighbors = [('Gi0/1', 'SW-B', 'Gi0/0'), ('Gi0/1', 'SW-B', 'Gi0/1')]
+        uplink, downstream = bootstrap_core.classify_uplink(neighbors, None)
+        self.assertEqual(downstream, ['Gi0/1'])
+
+    def test_no_neighbor_matches_parent(self):
+        neighbors = [('Gi0/1', 'SW-B', 'Gi0/0')]
+        uplink, downstream = bootstrap_core.classify_uplink(neighbors, 'SW-NOT-PRESENT')
+        self.assertIsNone(uplink)
+        self.assertEqual(downstream, ['Gi0/1'])
+
+
+# ── bootstrap_core: IP planning ──────────────────────────────────────────────
+
+class TestBuildChildPool(unittest.TestCase):
+    def test_deterministic_subnet_allocation(self):
+        pool1 = bootstrap_core._build_child_pool(1, '10.99.0.0/16', 24, '10.99.0.5')
+        self.assertEqual(pool1.subnet, '10.99.1.0/24')
+        self.assertEqual(pool1.gateway, '10.99.0.5')
+        # .1 is deliberately left free (e.g. for gateway/router use) —
+        # the DHCP range starts at the second usable host.
+        self.assertEqual(pool1.range_start, '10.99.1.2')
+        self.assertEqual(pool1.range_end, '10.99.1.253')
+
+    def test_different_pool_indices_get_different_subnets(self):
+        pool1 = bootstrap_core._build_child_pool(1, '10.99.0.0/16', 24, '10.99.0.5')
+        pool2 = bootstrap_core._build_child_pool(2, '10.99.0.0/16', 24, '10.99.1.5')
+        self.assertNotEqual(pool1.subnet, pool2.subnet)
+
+
+# ── bootstrap_core: jump-host route injection ────────────────────────────────
+
+class _FakeRouteSession:
+    """Fake JumpHostSession exposing only run_command(), for testing
+    add_jump_host_route()'s idempotency without a real SSH session."""
+
+    def __init__(self, existing_routes=None):
+        self.existing_routes = existing_routes or set()
+        self.commands = []
+
+    def run_command(self, command, timeout=30):
+        self.commands.append(command)
+        if command.startswith('ip route show'):
+            subnet = command.split()[-1]
+            return (0, subnet if subnet in self.existing_routes else '', '')
+        return (0, '', '')
+
+
+class TestAddJumpHostRoute(unittest.TestCase):
+    def test_adds_route_when_absent(self):
+        session = _FakeRouteSession()
+        added = bootstrap_core.add_jump_host_route(session, '10.99.1.0/24', '10.99.0.5')
+        self.assertTrue(added)
+        self.assertIn('ip route add 10.99.1.0/24 via 10.99.0.5', session.commands)
+
+    def test_skips_when_already_present(self):
+        session = _FakeRouteSession(existing_routes={'10.99.1.0/24'})
+        added = bootstrap_core.add_jump_host_route(session, '10.99.1.0/24', '10.99.0.5')
+        self.assertFalse(added)
+        self.assertNotIn('ip route add 10.99.1.0/24 via 10.99.0.5', session.commands)
+
+
+# ── cutover_core: dead-man's-switch flow dispatch ───────────────────────────
+
+class _FakeCutoverDevice:
+    """Stub device object recording every command sent — enough to verify
+    cutover_core's command SEQUENCING without any real device/SSH I/O."""
+
+    def __init__(self, responses=None):
+        self.sent = []
+        self._responses = responses or {}
+
+    def send_command(self, cmd, wait_time=0.5):
+        self.sent.append(cmd)
+        return self._responses.get(cmd, '')
+
+    def apply_configuration(self, lines):
+        self.sent.append(('apply_configuration', tuple(lines)))
+        return 0
+
+
+class TestCutoverFlowDispatch(unittest.TestCase):
+    def test_cisco_style_arms_revert_before_applying_config(self):
+        device_obj = _FakeCutoverDevice()
+        cutover_core._apply_cisco_style(
+            device_obj, vendor_drivers_core.CISCO_DRIVER, ['line1'], 5)
+        self.assertEqual(device_obj.sent[0], 'copy running-config startup-config')
+        self.assertEqual(device_obj.sent[1], 'reload in 5')
+        self.assertEqual(device_obj.sent[2], ('apply_configuration', ('line1',)))
+
+    def test_commit_confirmed_style_enters_context_then_commits_last(self):
+        device_obj = _FakeCutoverDevice()
+        rejected = cutover_core._apply_commit_confirmed_style(
+            device_obj, vendor_drivers_core.JUNIPER_DRIVER, ['set x'], 5)
+        self.assertEqual(device_obj.sent[0], 'configure')
+        self.assertEqual(device_obj.sent[1], 'set x')
+        self.assertEqual(device_obj.sent[-1], 'commit confirmed 5')
+        self.assertEqual(rejected, 0)
+
+    def test_commit_confirmed_style_never_calls_exit_config_mode(self):
+        # exit_config_mode() isn't even defined on the stub — if
+        # _apply_commit_confirmed_style tried to call it, this would raise
+        # AttributeError instead of completing normally.
+        device_obj = _FakeCutoverDevice()
+        cutover_core._apply_commit_confirmed_style(
+            device_obj, vendor_drivers_core.JUNIPER_DRIVER, ['set x'], 5)
+
+    def test_commit_confirmed_style_counts_rejections(self):
+        device_obj = _FakeCutoverDevice(responses={'bad line': 'error: invalid input'})
+        rejected = cutover_core._apply_commit_confirmed_style(
+            device_obj, vendor_drivers_core.JUNIPER_DRIVER, ['bad line', 'good line'], 5)
+        self.assertEqual(rejected, 1)
+
+    def test_arista_enters_named_session_and_commits_with_timer(self):
+        device_obj = _FakeCutoverDevice()
+        cutover_core._apply_commit_confirmed_style(
+            device_obj, vendor_drivers_core.ARISTA_DRIVER, ['interface Eth1'], 5)
+        self.assertTrue(device_obj.sent[0].startswith('configure session '))
+        self.assertEqual(device_obj.sent[-1], 'commit timer 5')
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

@@ -1,0 +1,13 @@
+.gitignore
+__pycache__/
+logs/
+topology_Arista*
+lab_template.j2
+lab_config.yaml
+.DS_Store
+.claude/
+assets/eve_icons/
+bootstrap_addresses.yaml
+bootstrap_topology_*.jpg
+assets/ztp_tftp/
+assets/ztp_http/

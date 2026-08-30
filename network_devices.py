@@ -3,6 +3,8 @@ import re
 import time
 from abc import ABC, abstractmethod
 
+import paramiko
+
 # =============================================================================
 # GENERIC BASE CLASS
 # =============================================================================
@@ -507,3 +509,96 @@ class DeviceFactory:
         if vendor_class not in cls.SUPPORTED_VENDORS:
             cls.SUPPORTED_VENDORS.append(vendor_class)
             print(f"  ✓ Added support for {vendor_class.VENDOR_NAME}")
+
+# =============================================================================
+# SSH TRANSPORT ADAPTER (for real hardware reached directly over SSH,
+# instead of EVE-NG's Telnet-console-port model)
+# =============================================================================
+
+class SSHShellAdapter:
+    """Wraps a paramiko Channel (from SSHClient.invoke_shell()) to expose
+    the same .write()/.read_very_eager()/.read_until() surface that
+    GenericNetworkDevice.send_command/send_command_expect and
+    DeviceFactory's detection helpers expect from a telnetlib.Telnet-like
+    object — a pure duck-typing adapter, so none of the device classes
+    above need to change to be driven over SSH instead of Telnet.
+    """
+
+    def __init__(self, channel, ssh_client=None):
+        self._channel = channel
+        self._ssh_client = ssh_client
+
+    def write(self, data):
+        self._channel.send(data)
+
+    def read_very_eager(self):
+        """Drain everything currently buffered without blocking — mirrors
+        telnetlib.Telnet.read_very_eager()'s non-blocking semantics."""
+        out = b""
+        while self._channel.recv_ready():
+            out += self._channel.recv(4096)
+        return out
+
+    def read_until(self, expected, timeout=None):
+        """Poll the channel until `expected` appears in the accumulated
+        buffer or timeout elapses; returns everything read so far
+        (including the match, if found) — mirrors telnetlib.Telnet.
+        read_until()'s semantics closely enough for this project's
+        existing authenticate()/detection code, which only checks for
+        substring presence in the result rather than relying on the
+        precise telnetlib return-on-no-match behavior."""
+        deadline = None if timeout is None else time.time() + timeout
+        buf = b""
+        while expected not in buf:
+            if self._channel.recv_ready():
+                buf += self._channel.recv(4096)
+            elif deadline is not None and time.time() >= deadline:
+                break
+            else:
+                time.sleep(0.05)
+        return buf
+
+    def close(self):
+        try:
+            self._channel.close()
+        except Exception:
+            pass
+        if self._ssh_client is not None:
+            try:
+                self._ssh_client.close()
+            except Exception:
+                pass
+
+
+def open_ssh_shell(host, port, username, password=None, pkey=None, timeout=10, sock=None):
+    """Open an SSH session to a device and return an SSHShellAdapter
+    wrapping an interactive shell channel.
+
+    `sock`, if given, is a pre-opened paramiko Channel (from
+    JumpHostSession.open_direct_tcp_channel()) to tunnel this SSH session
+    through — real devices in this pipeline are typically only reachable
+    from the jump host's own network, not from the operator's workstation
+    directly, the same reason SecureTelnetManager.get_telnet_connection()
+    tunnels Telnet through one SSH session to the EVE-NG host. When `sock`
+    is omitted, connects directly to `host`/`port` as normal.
+
+    look_for_keys=False, allow_agent=False: confirmed against a real
+    Cisco IOS SSH stack (IOSv/IOSvL2-style) that paramiko.SSHClient's
+    default behavior of probing local identity files / a running
+    ssh-agent BEFORE falling back to the given password causes the
+    device to drop the connection outright, surfacing as a generic
+    "Authentication failed: transport shut down or saw EOF" — even
+    though the device's password auth is entirely fine on its own (a
+    raw paramiko.Transport.auth_password() call, skipping that probing,
+    succeeds immediately). Every caller in this pipeline always supplies
+    an explicit password or key, so disabling both probes is also just
+    correct behavior for automation code — never silently try unrelated
+    local credentials against a network device.
+    """
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(host, port=port, username=username, password=password,
+                    pkey=pkey, timeout=timeout, sock=sock,
+                    look_for_keys=False, allow_agent=False)
+    channel = client.invoke_shell()
+    return SSHShellAdapter(channel, ssh_client=client)
